@@ -252,7 +252,7 @@ def ensure_single_file_onnx(onnx_path: Path) -> None:
 
 def verify_onnx_equivalence(
     wrapper: nn.Module,
-    onnx_path: Path,
+    sess: ort.InferenceSession,
     inter_channels: int,
     frames: int,
     expected_hop: int,
@@ -281,7 +281,6 @@ def verify_onnx_equivalence(
             torch.from_numpy(noise_np),
         ).cpu().numpy()
 
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_out = sess.run(
         ["audio"],
         {
@@ -376,9 +375,14 @@ def convert_pth_to_fp32_onnx(
     ensure_single_file_onnx(gen_path)
 
     if verify:
+        # 复用单个 ORT 会话避免重复分配 3 份 CPU 内存
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 2))
+        sess = ort.InferenceSession(str(gen_path), sess_options=opts, providers=["CPUExecutionProvider"])
         test_lengths = [80, frames, 600] if dynamic_frames else [frames]
         for t_len in test_lengths:
-            verify_onnx_equivalence(wrapper, gen_path, inter_channels, t_len, output_hop)
+            verify_onnx_equivalence(wrapper, sess, inter_channels, t_len, output_hop)
+        del sess
 
     gen_sha = sha256_file(gen_path)
     gen_size = gen_path.stat().st_size

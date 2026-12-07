@@ -122,12 +122,23 @@ def create_app(
         upload_dir = root / "logs" / exp_name / "uploaded_audio"
         upload_dir.mkdir(parents=True, exist_ok=True)
         dest_path = upload_dir / f"source{ext}"
+        max_upload_mb = max(10, int(os.environ.get("VG_AGENT_MAX_UPLOAD_MB", "500")))
+        max_upload_bytes = max_upload_mb * 1024 * 1024
         written = 0
-        with dest_path.open("wb") as out:
-            async for chunk in request.stream():
-                if chunk:
-                    out.write(chunk)
-                    written += len(chunk)
+        try:
+            with dest_path.open("wb") as out:
+                async for chunk in request.stream():
+                    if chunk:
+                        written += len(chunk)
+                        if written > max_upload_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Sample audio exceeds limit ({max_upload_mb} MB)",
+                            )
+                        out.write(chunk)
+        except HTTPException:
+            dest_path.unlink(missing_ok=True)
+            raise
         if written == 0:
             dest_path.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="Empty sample audio body")

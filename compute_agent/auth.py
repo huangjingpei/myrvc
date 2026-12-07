@@ -51,6 +51,12 @@ class NonceCache:
                 expired = [k for k, ts in self._store.items() if now - ts > self.ttl_seconds]
                 for k in expired:
                     self._store.pop(k, None)
+                # Hard memory ceiling: if still full under burst load, evict oldest entries
+                if len(self._store) >= self.max_entries:
+                    overflow = len(self._store) - self.max_entries + max(1, self.max_entries // 8)
+                    oldest = sorted(self._store.items(), key=lambda kv: kv[1])[:overflow]
+                    for k, _ in oldest:
+                        self._store.pop(k, None)
             prev = self._store.get(nonce)
             if prev is not None and (now - prev) <= self.ttl_seconds:
                 return False

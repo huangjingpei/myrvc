@@ -215,6 +215,7 @@ class CacheCleaner:
 
         if clean_temp:
             total_freed += self._cleanup_temp(temp_max_age_sec=temp_max_age_sec, deleted=deleted_all)
+        total_freed += self._prune_old_job_records(keep_latest=50, deleted=deleted_all)
 
         return {
             "mode": "all_idle",
@@ -237,4 +238,14 @@ class CacheCleaner:
             if temp_max_age_sec > 0 and (now - mtime) < temp_max_age_sec:
                 continue
             freed += _remove_path(child, self.temp_dir, deleted)
+        return freed
+
+    def _prune_old_job_records(self, keep_latest: int, deleted: List[str]) -> int:
+        jobs_dir = self.repo_root / "compute_agent_jobs"
+        if not jobs_dir.is_dir():
+            return 0
+        files = sorted(jobs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        freed = 0
+        for old_file in files[keep_latest:]:
+            freed += _remove_path(old_file, jobs_dir, deleted)
         return freed

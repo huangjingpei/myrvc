@@ -64,14 +64,26 @@ def query_gpu_info() -> List[Dict[str, Any]]:
         return []
 
 
-def _tail_text(path: Path, max_chars: int = 8000) -> str:
+def _tail_text(path: Path, max_chars: int = 8000, max_bytes: int = 32768) -> str:
+    """O(1) 内存读取日志文件末尾，避免训练期间 train.log 涨到数十 MB 时反复整文件读入内存。"""
     if not path.is_file():
         return ""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if size > max_bytes:
+                f.seek(size - max_bytes, os.SEEK_SET)
+            else:
+                f.seek(0, os.SEEK_SET)
+            raw = f.read()
+        text = raw.decode("utf-8", errors="replace")
         return text[-max_chars:] if len(text) > max_chars else text
     except OSError:
         return ""
+
+
+MAX_CACHED_JOBS = 100
 
 
 class TrainingJobRunner:
@@ -100,27 +112,45 @@ class TrainingJobRunner:
         return self.jobs_dir / f"{job_id}.json"
 
     def _load_existing_jobs(self) -> None:
-        for p in sorted(self.jobs_dir.glob("*.json")):
+        files = sorted(self.jobs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for idx, p in enumerate(files):
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
                 jid = data.get("remote_job_id")
                 if not jid:
                     continue
-                # Any job still marked running from a previous crashed process is marked FAILED
                 if data.get("status") in ("ACCEPTED", "PREPROCESSING", "EXTRACTING", "TRAINING", "EXPORTING_ONNX"):
                     data["status"] = "FAILED"
                     data["error_stage"] = data.get("status")
                     data["error_message"] = "算力机代理进程重启，原训练子进程已中断"
                     self._save_job_unlocked(data)
-                self._jobs[jid] = data
+                if idx < MAX_CACHED_JOBS:
+                    self._jobs[jid] = data
             except Exception:
                 pass
 
+    def _evict_old_jobs_unlocked(self) -> None:
+        if len(self._jobs) <= MAX_CACHED_JOBS:
+            return
+        candidates = [
+            (jid, int(j.get("updated_at", 0)))
+            for jid, j in self._jobs.items()
+            if jid != self._active_job_id
+            and j.get("status") in ("READY_FOR_DOWNLOAD", "FAILED", "CANCELLED")
+        ]
+        candidates.sort(key=lambda kv: kv[1])
+        overflow = len(self._jobs) - MAX_CACHED_JOBS
+        for jid, _ in candidates[:overflow]:
+            self._jobs.pop(jid, None)
+
     def _save_job_unlocked(self, job: Dict[str, Any]) -> None:
         job["updated_at"] = int(time.time())
+        if isinstance(job.get("log_tail"), str) and len(job["log_tail"]) > 8000:
+            job["log_tail"] = job["log_tail"][-8000:]
         tmp = self._job_file(job["remote_job_id"]).with_suffix(".json.tmp")
         tmp.write_text(json.dumps(job, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._job_file(job["remote_job_id"]))
+        self._evict_old_jobs_unlocked()
 
     def active_exp_names(self) -> Set[str]:
         with self._lock:
@@ -135,9 +165,20 @@ class TrainingJobRunner:
             return self._active_job_id is not None
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        if not re.match(r"^[a-fA-F0-9_-]{8,64}$", str(job_id or "")):
+            return None
         with self._lock:
             job = self._jobs.get(job_id)
-            return copy.deepcopy(job) if job else None
+            if job is not None:
+                return copy.deepcopy(job)
+        # 被 LRU 淘汰的历史任务按需从磁盘读取，不常驻内存
+        jfile = self._job_file(job_id)
+        if jfile.is_file():
+            try:
+                return json.loads(jfile.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+        return None
 
     def get_artifact_path(self, job_id: str, filename: str) -> Optional[Path]:
         if filename not in ("generator.onnx", "manifest.json"):
@@ -236,12 +277,17 @@ class TrainingJobRunner:
         with self._lock:
             return self._cancel_requested
 
-    def _spawn(self, args: List[str], env: Optional[Dict[str, str]] = None, log_file: Optional[Path] = None) -> subprocess.Popen:
+    def _spawn(
+        self,
+        args: List[str],
+        env: Optional[Dict[str, str]] = None,
+        console_log: Optional[Path] = None,
+    ) -> subprocess.Popen:
         proc_env = os.environ.copy()
         proc_env["PYTHONIOENCODING"] = "utf-8"
         if env:
             proc_env.update(env)
-        stdout_target = open(log_file, "ab") if log_file else subprocess.PIPE
+        stdout_target = open(console_log, "ab") if console_log else subprocess.DEVNULL
         kwargs: Dict[str, Any] = {
             "cwd": str(self.repo_root),
             "env": proc_env,
@@ -253,7 +299,7 @@ class TrainingJobRunner:
         else:
             kwargs["start_new_session"] = True
         proc = subprocess.Popen(args, **kwargs)
-        proc._vg_log_handle = stdout_target if log_file else None  # type: ignore[attr-defined]
+        proc._vg_log_handle = stdout_target if console_log else None  # type: ignore[attr-defined]
         with self._lock:
             self._active_procs.append(proc)
         return proc
@@ -266,6 +312,7 @@ class TrainingJobRunner:
         stage_name: str,
         parse_epoch: bool = False,
         total_epoch: int = 200,
+        fallback_log: Optional[Path] = None,
     ) -> None:
         try:
             while True:
@@ -274,8 +321,10 @@ class TrainingJobRunner:
                         terminate_process_tree(p)
                     raise InterruptedError("任务已被管理员取消")
                 alive = [p for p in procs if p.poll() is None]
-                if log_path and log_path.is_file():
-                    tail = _tail_text(log_path, 6000)
+                tail = _tail_text(log_path, 6000) if (log_path and log_path.is_file()) else ""
+                if not tail and fallback_log and fallback_log.is_file():
+                    tail = _tail_text(fallback_log, 6000)
+                if tail:
                     updates: Dict[str, Any] = {"log_tail": tail}
                     if parse_epoch and total_epoch > 0:
                         matches = EPOCH_RE.findall(tail)
@@ -294,11 +343,10 @@ class TrainingJobRunner:
                 rc = p.returncode
                 if rc != 0:
                     tail = _tail_text(log_path, 4000) if log_path else ""
-                    if not tail and p.stdout:
-                        try:
-                            tail = p.stdout.read().decode("utf-8", errors="replace")[-4000:]
-                        except Exception:
-                            pass
+                    if fallback_log and fallback_log.is_file():
+                        fb = _tail_text(fallback_log, 2000)
+                        if fb:
+                            tail = (tail + "\n[stderr/console]\n" + fb)[-4000:]
                     raise RuntimeError(f"{stage_name} 进程异常退出 (exit={rc}): {tail[-800:]}")
         finally:
             for p in procs:
@@ -405,7 +453,7 @@ class TrainingJobRunner:
             batch_size = int(tc.get("batchSize", tc.get("batch_size", 20)))
             speaker_id = int(tc.get("speakerId", tc.get("speaker_id", 0)))
             gpus = str(tc.get("gpus", "0")).strip()
-            gpus_rmvpe = str(tc.get("gpusRmvpe", tc.get("gpus_rmvpe", "0-0"))).strip()
+            gpus_rmvpe = str(tc.get("gpusRmvpe", tc.get("gpus_rmvpe", "0"))).strip()
             save_latest = bool(tc.get("saveLatestOnly", tc.get("save_latest_only", True)))
             cache_gpu = bool(tc.get("cacheGpu", tc.get("cache_gpu", False)))
             save_small = bool(tc.get("saveSmallWeights", tc.get("save_small_weights", False)))
@@ -422,10 +470,11 @@ class TrainingJobRunner:
             exp_dir.mkdir(parents=True, exist_ok=True)
             trainset_dir = sample_audio_path.parent
 
-            # Stage 1: 数据切分预处理
+            # Stage 1: 数据切分预处理（stdout 写独立 console 日志，避免与 preprocess.py 自身写 preprocess.log 冲突/重复）
             stage = "PREPROCESSING"
             self._update_job(job_id, status="PREPROCESSING", stage_message="Stage 1/4: 干声切分与重采样预处理...", progress_pct=6)
             prep_log = exp_dir / "preprocess.log"
+            prep_console = exp_dir / "agent_preprocess_console.log"
             prep_log.write_text("", encoding="utf-8")
             p_prep = self._spawn(
                 [
@@ -438,14 +487,15 @@ class TrainingJobRunner:
                     "False",
                     "3.7",
                 ],
-                log_file=prep_log,
+                console_log=prep_console,
             )
-            self._wait_procs(job_id, [p_prep], prep_log, "数据切分")
+            self._wait_procs(job_id, [p_prep], prep_log, "数据切分", fallback_log=prep_console)
 
             # Stage 2: F0 与 HuBERT 特征提取
             stage = "EXTRACTING"
             self._update_job(job_id, status="EXTRACTING", stage_message="Stage 2/4: 提取音高 F0 与 HuBERT 特征...", progress_pct=14)
             feat_log = exp_dir / "extract_f0_feature.log"
+            feat_console = exp_dir / "agent_extract_console.log"
             feat_log.write_text("", encoding="utf-8")
 
             if if_f0:
@@ -455,7 +505,7 @@ class TrainingJobRunner:
                     f0_procs.append(
                         self._spawn(
                             [self.python_exe, "train/dataset/extract_f0.py", "cpu", str(exp_dir), str(cpu_threads), f0_method],
-                            log_file=feat_log,
+                            console_log=feat_console,
                         )
                     )
                 else:
@@ -473,10 +523,10 @@ class TrainingJobRunner:
                                     str(exp_dir),
                                     is_half,
                                 ],
-                                log_file=feat_log,
+                                console_log=exp_dir / f"agent_f0_{idx}.log",
                             )
                         )
-                self._wait_procs(job_id, f0_procs, feat_log, "F0 提取")
+                self._wait_procs(job_id, f0_procs, feat_log, "F0 提取", fallback_log=feat_console)
 
             feat_gpus = [g for g in gpus.split("-") if g != ""] if has_gpu else []
             hub_procs: List[subprocess.Popen] = []
@@ -496,7 +546,7 @@ class TrainingJobRunner:
                                 version,
                                 is_half,
                             ],
-                            log_file=feat_log,
+                            console_log=exp_dir / f"agent_hubert_{idx}.log",
                         )
                     )
             else:
@@ -512,10 +562,10 @@ class TrainingJobRunner:
                             version,
                             "False",
                         ],
-                        log_file=feat_log,
+                        console_log=feat_console,
                     )
                 )
-            self._wait_procs(job_id, hub_procs, feat_log, "HuBERT 特征提取")
+            self._wait_procs(job_id, hub_procs, feat_log, "HuBERT 特征提取", fallback_log=feat_console)
 
             # Stage 3: RVC v2 训练 -> .pth
             stage = "TRAINING"
@@ -527,6 +577,7 @@ class TrainingJobRunner:
             )
             self._prepare_filelist_and_config(exp_name, sr, if_f0, version, speaker_id)
             train_log = exp_dir / "train.log"
+            train_console = exp_dir / "agent_train_console.log"
             train_log.write_text("", encoding="utf-8")
 
             train_cmd = [
@@ -550,8 +601,16 @@ class TrainingJobRunner:
             if pretrained_d:
                 train_cmd.extend(["-pd", pretrained_d])
 
-            p_train = self._spawn(train_cmd, log_file=train_log)
-            self._wait_procs(job_id, [p_train], train_log, "模型训练", parse_epoch=True, total_epoch=total_epoch)
+            p_train = self._spawn(train_cmd, console_log=train_console)
+            self._wait_procs(
+                job_id,
+                [p_train],
+                train_log,
+                "模型训练",
+                parse_epoch=True,
+                total_epoch=total_epoch,
+                fallback_log=train_console,
+            )
 
             pth_path = self.repo_root / "assets" / "weights" / f"{exp_name}.pth"
             if not pth_path.is_file():
@@ -593,7 +652,7 @@ class TrainingJobRunner:
             if not verify_eq:
                 onnx_cmd.append("--skip-verify")
 
-            p_onnx = self._spawn(onnx_cmd, log_file=onnx_log)
+            p_onnx = self._spawn(onnx_cmd, console_log=onnx_log)
             self._wait_procs(job_id, [p_onnx], onnx_log, "ONNX 导出")
 
             gen_path = export_dir / "generator.onnx"
