@@ -2,6 +2,12 @@ import os
 import sys
 import traceback
 
+# 以脚本方式启动时 sys.path[0] 是脚本目录，项目根目录不在 sys.path 中；
+# 移除脚本目录并把项目根目录放到最前面，才能导入 infer/configs/tools 等包。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [path for path in sys.path if os.path.abspath(path) != _HERE]
+sys.path.insert(0, os.path.dirname(os.path.dirname(_HERE)))
+
 import parselmouth
 
 import logging

@@ -282,6 +282,20 @@ sr_dict = {
     "48k": 48000,
 }
 
+UPLOAD_AUDIO_EXTENSIONS = {
+    ".wav",
+    ".mp3",
+    ".flac",
+    ".m4a",
+    ".ogg",
+    ".opus",
+    ".aac",
+    ".wma",
+    ".mp4",
+    ".mkv",
+    ".webm",
+}
+
 MULTISPEAKER_PAGE_SIZE = 10
 MULTISPEAKER_MAX_ROWS = 110
 
@@ -329,7 +343,11 @@ def change_training_mode(training_mode):
     textbox_update = gr.Textbox.update(label=label, placeholder=placeholder)
     if multi:
         textbox_update["value"] = ""
-    return textbox_update, gr.Slider.update(visible=not multi)
+    return (
+        textbox_update,
+        gr.Slider.update(visible=not multi),
+        gr.Group.update(visible=not multi),
+    )
 
 
 def sync_exp_name(source_value, target_value):
@@ -938,6 +956,66 @@ def preprocess_dataset(trainset_dir, exp_dir, sr, n_p, training_mode=None):
 
 def stop_preprocess_dataset():
     return stop_train_task("数据切分")
+
+
+def uploaded_file_info(item):
+    path = getattr(item, "name", item)
+    name = getattr(item, "orig_name", None) or os.path.basename(str(path))
+    return str(path), os.path.basename(str(name))
+
+
+def save_uploaded_trainset(files, exp_dir):
+    """把浏览器上传的音频复制到实验目录，并返回可直接用于训练的服务端路径。"""
+    exp_name = str(exp_dir or "").strip()
+    if not exp_name:
+        return gr.Textbox.update(), format_status(
+            "上传音频", "失败", i18n("请先在 step1 填写实验名")
+        )
+    if not files:
+        return gr.Textbox.update(), format_status(
+            "上传音频", "失败", i18n("请先选择本机音频文件")
+        )
+    if isinstance(files, (str, os.PathLike)):
+        files = [files]
+    candidates = []
+    skipped = 0
+    for item in files:
+        source, name = uploaded_file_info(item)
+        extension = os.path.splitext(name)[1].lower()
+        if extension not in UPLOAD_AUDIO_EXTENSIONS or not os.path.isfile(source):
+            skipped += 1
+            continue
+        candidates.append((source, name))
+    if not candidates:
+        return gr.Textbox.update(), format_status(
+            "上传音频", "失败", i18n("没有可用的音频文件")
+        )
+
+    base_dir = os.path.join(experiment_path(exp_name), "uploaded_audio")
+    upload_dir = os.path.join(base_dir, time.strftime("%Y%m%d-%H%M%S"))
+    suffix = 1
+    while os.path.exists(upload_dir):
+        upload_dir = os.path.join(
+            base_dir, "%s-%s" % (time.strftime("%Y%m%d-%H%M%S"), suffix)
+        )
+        suffix += 1
+    os.makedirs(upload_dir, exist_ok=True)
+
+    used_names = set()
+    for source, name in candidates:
+        stem, extension = os.path.splitext(name)
+        target_name = name
+        index = 1
+        while target_name.lower() in used_names:
+            target_name = "%s_%s%s" % (stem, index, extension)
+            index += 1
+        used_names.add(target_name.lower())
+        shutil.copy2(source, os.path.join(upload_dir, target_name))
+
+    detail = i18n("已上传 %s 个音频到：%s") % (len(candidates), upload_dir)
+    if skipped:
+        detail += "\n" + i18n("已跳过 %s 个非音频文件") % skipped
+    return upload_dir, format_status("上传音频", "已完成", detail)
 
 
 # but2.click(extract_f0,[gpus6,np7,f0method8,if_f0_3,trainset_dir4],[info2])
@@ -2289,6 +2367,33 @@ with gr.Blocks(title="RVC WebUI", css=TRAINING_INFO_CSS) as app:
                             max_lines=5,
                             elem_id="training-info-step2a",
                         )
+                with gr.Group() as upload_group:
+                    gr.Markdown(
+                        value=i18n(
+                            "从其他电脑访问时，可直接选择本机音频，通过 HTTP POST 上传到服务端。点击上传后会自动把上面的训练文件夹路径填成本次上传目录，可直接开始数据提取或一键训练（仅单说话人训练，每次上传会新建一个服务端目录）。"
+                        )
+                    )
+                    with gr.Row():
+                        upload_files = gr.File(
+                            label=i18n("选择本机音频文件（可多选）"),
+                            file_count="multiple",
+                            file_types=["audio"],
+                        )
+                        with gr.Column(scale=1, min_width=220):
+                            upload_button = gr.Button(
+                                i18n("上传并使用这些音频"), variant="secondary"
+                            )
+                            upload_info = gr.Textbox(
+                                label=i18n("上传结果"),
+                                value="",
+                                lines=3,
+                                max_lines=3,
+                            )
+                upload_button.click(
+                    save_uploaded_trainset,
+                    [upload_files, exp_dir1],
+                    [trainset_dir4, upload_info],
+                )
                 but1.click(
                     preprocess_dataset,
                     [trainset_dir4, exp_dir1, sr2, np7, training_mode],
@@ -2304,7 +2409,7 @@ with gr.Blocks(title="RVC WebUI", css=TRAINING_INFO_CSS) as app:
                 training_mode.change(
                     change_training_mode,
                     [training_mode],
-                    [trainset_dir4, spk_id5],
+                    [trainset_dir4, spk_id5, upload_group],
                     queue=False,
                 )
             with gr.Group():
@@ -2837,6 +2942,17 @@ with gr.Blocks(title="RVC WebUI", css=TRAINING_INFO_CSS) as app:
                 gr.Markdown(value=info)
             except Exception:
                 gr.Markdown(traceback.format_exc())
+
+    # 音色下拉框的 choices 在创建组件时就固定进了页面配置，服务运行期间新增的
+    # .pth 不会自动出现在浏览器刷新后的页面里。每次加载页面时重新扫描
+    # assets/weights，使刷新浏览器和重启服务都能看到最新训练产物。
+    app.load(
+        fn=change_choices,
+        inputs=[],
+        outputs=[sid0],
+        queue=False,
+        api_name="infer_refresh_on_load",
+    )
 
     if config.iscolab:
         app.queue(concurrency_count=511, max_size=1022).launch(share=True)

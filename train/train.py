@@ -1,6 +1,13 @@
 import os
+import sys
 import logging
 import warnings
+
+# 以 `python train/train.py` 方式启动时 sys.path[0] 是脚本目录，既不在项目根目录，
+# 其下的 train.py 还会遮蔽 train 包；因此移除脚本目录并把项目根目录放到最前面。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:] = [path for path in sys.path if os.path.abspath(path) != _HERE]
+sys.path.insert(0, os.path.dirname(_HERE))
 
 warnings.filterwarnings(
     "ignore",

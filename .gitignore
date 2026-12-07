@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+runtime/
+
+# 模型权重与用户数据
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.index
+assets/weights/
+assets/indices/
+assets/pretrained/
+assets/pretrained_v2/
+assets/hubert_base/
+assets/rmvpe/
+assets/pymss_weights/*.ckpt
+logs/
+opt/
+TEMP/
+.model-downloads/
+
+# 二进制工具
+ffmpeg.exe
+ffprobe.exe
+
+# 编辑器 / 工具缓存
+.trae/
+.idea/
+
+# 系统文件
+.DS_Store
+Thumbs.db
