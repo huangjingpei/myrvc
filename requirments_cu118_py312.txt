@@ -39,6 +39,7 @@ pymss-core==0.1.4
 # ONNX Runtime 1.18.x is the CUDA 11 / cuDNN 8 generation with Python 3.12
 # Windows wheels. The CUDA DLL packages are pinned because later cuDNN/CUDA
 # majors are ABI-incompatible with this provider build.
+onnx>=1.16.0,<1.18
 onnxruntime-gpu>=1.18.0,<1.19
 nvidia-cudnn-cu11==8.9.5.29
 nvidia-cublas-cu11==11.11.3.6

@@ -431,9 +431,35 @@ class TrainingJobRunner:
             encoding="utf-8",
         )
 
+    def _preflight_check_onnx_deps(self) -> None:
+        """训练开始前快速校验 ONNX 导出依赖，避免跑完全部 Epoch 后在 Stage 4 才因缺包失败。"""
+        probe_code = (
+            "import onnx, onnxruntime; "
+            "print(getattr(onnx, '__version__', '?'), getattr(onnxruntime, '__version__', '?'))"
+        )
+        proc = subprocess.run(
+            [self.python_exe, "-c", probe_code],
+            cwd=str(self.repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            last_line = detail[-1] if detail else f"exit={proc.returncode}"
+            raise RuntimeError(
+                "算力机 Python 环境缺少或无法加载 ONNX 导出依赖（onnx / onnxruntime），已提前终止以避免白跑训练。"
+                f"请在算力机执行：\"{self.python_exe}\" -m pip install \"onnx==1.17.0\" \"numpy>=1.26.4,<2\" "
+                f"（原始错误：{last_line}）"
+            )
+
     def _run_job_thread(self, job_id: str, sample_audio_path: Path) -> None:
         stage = "PREPROCESSING"
         try:
+            self._preflight_check_onnx_deps()
             job = self.get_job(job_id)
             assert job is not None
             exp_name = job["exp_name"]

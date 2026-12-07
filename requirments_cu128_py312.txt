@@ -38,6 +38,7 @@ pymss-core==0.1.4
 
 # ONNX Runtime 1.19.x uses the CUDA 12 / cuDNN 9 provider ABI. Later current
 # releases have moved to CUDA 13, so this compatibility window is intentional.
+onnx>=1.16.0,<1.18
 onnxruntime-gpu>=1.19.2,<1.20
 coloredlogs>=15.0,<16
 

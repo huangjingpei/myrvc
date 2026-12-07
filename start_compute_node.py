@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -74,6 +75,24 @@ def main() -> int:
         app.state.webui_manager.set_enabled(False)
     elif args.enable_webui:
         app.state.webui_manager.set_enabled(True)
+
+    try:
+        probe = subprocess.run(
+            [args.pycmd, "-c", "import onnx, onnxruntime"],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        if probe.returncode != 0:
+            print(
+                "[WARN] 检测到当前 Python 环境缺少或无法加载 onnx / onnxruntime，训练任务将在开始前提前失败。\n"
+                f'       请先执行："{args.pycmd}" -m pip install "onnx==1.17.0" "numpy>=1.26.4,<2"',
+                file=sys.stderr,
+            )
+    except Exception as exc:
+        print(f"[WARN] 启动预检 onnx/onnxruntime 跳过：{exc}", file=sys.stderr)
 
     print(
         f"[ComputeAgent] Starting on http://{args.host}:{args.port} | "

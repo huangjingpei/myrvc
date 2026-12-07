@@ -41,6 +41,7 @@ numpy>=1.26.4,<2
 
 # ONNX Runtime providers are platform-specific because all variants expose the
 # same Python module. Windows uses DirectML; Linux uses the CPU provider.
+onnx>=1.16.0,<1.18
 onnxruntime-directml>=1.24.4,<2; platform_system == "Windows"
 onnxruntime>=1.24.4,<2; platform_system != "Windows"
 coloredlogs>=15.0,<16
