@@ -1,0 +1,651 @@
+# -*- coding: utf-8 -*-
+"""Single-GPU exclusive RVC v2 training + FP32 ONNX export job runner for myrvc."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+
+from compute_agent.cache_cleaner import validate_managed_exp_name
+from compute_agent.webui_manager import terminate_process_tree
+
+SR_MAP = {"32k": 32000, "40k": 40000, "48k": 48000}
+EPOCH_RE = re.compile(r"(?:Train\s+Epoch|Epoch)\s*[:：=]?\s*(\d+)", re.IGNORECASE)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def query_gpu_info() -> List[Dict[str, Any]]:
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.used,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        gpus: List[Dict[str, Any]] = []
+        for line in res.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 5:
+                gpus.append(
+                    {
+                        "index": int(parts[0]),
+                        "name": parts[1],
+                        "memory_total_mb": int(float(parts[2])),
+                        "memory_used_mb": int(float(parts[3])),
+                        "utilization_pct": int(float(parts[4])),
+                    }
+                )
+        return gpus
+    except Exception:
+        return []
+
+
+def _tail_text(path: Path, max_chars: int = 8000) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        return text[-max_chars:] if len(text) > max_chars else text
+    except OSError:
+        return ""
+
+
+class TrainingJobRunner:
+    """
+    Executes one RVC v2 training + FP32 ONNX export job at a time (single-GPU mutex).
+    Invokes myrvc's native train/ scripts directly so it works even when WebUI is disabled.
+    """
+
+    def __init__(self, repo_root: Path, python_exe: str) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.python_exe = python_exe
+        self.jobs_dir = self.repo_root / "compute_agent_jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.exports_dir = self.repo_root / "exports"
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+
+        self._lock = threading.Lock()
+        self._active_job_id: Optional[str] = None
+        self._active_exp_name: Optional[str] = None
+        self._active_procs: List[subprocess.Popen] = []
+        self._cancel_requested = False
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._load_existing_jobs()
+
+    def _job_file(self, job_id: str) -> Path:
+        return self.jobs_dir / f"{job_id}.json"
+
+    def _load_existing_jobs(self) -> None:
+        for p in sorted(self.jobs_dir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                jid = data.get("remote_job_id")
+                if not jid:
+                    continue
+                # Any job still marked running from a previous crashed process is marked FAILED
+                if data.get("status") in ("ACCEPTED", "PREPROCESSING", "EXTRACTING", "TRAINING", "EXPORTING_ONNX"):
+                    data["status"] = "FAILED"
+                    data["error_stage"] = data.get("status")
+                    data["error_message"] = "算力机代理进程重启，原训练子进程已中断"
+                    self._save_job_unlocked(data)
+                self._jobs[jid] = data
+            except Exception:
+                pass
+
+    def _save_job_unlocked(self, job: Dict[str, Any]) -> None:
+        job["updated_at"] = int(time.time())
+        tmp = self._job_file(job["remote_job_id"]).with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(job, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._job_file(job["remote_job_id"]))
+
+    def active_exp_names(self) -> Set[str]:
+        with self._lock:
+            return {self._active_exp_name} if self._active_exp_name else set()
+
+    def active_job_id(self) -> Optional[str]:
+        with self._lock:
+            return self._active_job_id
+
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self._active_job_id is not None
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return copy.deepcopy(job) if job else None
+
+    def get_artifact_path(self, job_id: str, filename: str) -> Optional[Path]:
+        if filename not in ("generator.onnx", "manifest.json"):
+            return None
+        job = self.get_job(job_id)
+        if not job:
+            return None
+        exp_name = job.get("exp_name")
+        if not exp_name:
+            return None
+        target = (self.exports_dir / exp_name / filename).resolve()
+        if not target.is_file():
+            return None
+        try:
+            target.relative_to(self.exports_dir.resolve())
+        except ValueError:
+            return None
+        return target
+
+    def submit_job(
+        self,
+        exp_name: str,
+        voice_model_id: int,
+        user_id: int,
+        sample_audio_path: Path,
+        train_config: Dict[str, Any],
+        onnx_config: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        exp = validate_managed_exp_name(exp_name)
+        with self._lock:
+            if self._active_job_id is not None:
+                raise RuntimeError(f"BUSY:{self._active_job_id}")
+            remote_job_id = uuid.uuid4().hex[:16]
+            total_epoch = int(train_config.get("totalEpoch", train_config.get("total_epoch", 200)))
+            job: Dict[str, Any] = {
+                "remote_job_id": remote_job_id,
+                "exp_name": exp,
+                "voice_model_id": int(voice_model_id),
+                "user_id": int(user_id),
+                "status": "ACCEPTED",
+                "stage_message": "任务已受理，准备预处理干声",
+                "progress_pct": 2,
+                "current_epoch": 0,
+                "total_epoch": total_epoch,
+                "train_config": train_config,
+                "onnx_config": onnx_config,
+                "artifacts": {},
+                "log_tail": "",
+                "error_stage": None,
+                "error_message": None,
+                "created_at": int(time.time()),
+                "updated_at": int(time.time()),
+                "finished_at": None,
+            }
+            self._jobs[remote_job_id] = job
+            self._active_job_id = remote_job_id
+            self._active_exp_name = exp
+            self._active_procs = []
+            self._cancel_requested = False
+            self._save_job_unlocked(job)
+
+        t = threading.Thread(
+            target=self._run_job_thread,
+            args=(remote_job_id, sample_audio_path),
+            daemon=True,
+        )
+        t.start()
+        return copy.deepcopy(job)
+
+    def cancel_job(self, job_id: str) -> Dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                raise KeyError(f"Unknown remote_job_id: {job_id}")
+            if self._active_job_id == job_id:
+                self._cancel_requested = True
+                procs = list(self._active_procs)
+                job["stage_message"] = "正在停止训练子进程..."
+                self._save_job_unlocked(job)
+            else:
+                return copy.deepcopy(job)
+
+        for p in procs:
+            terminate_process_tree(p)
+        return self.get_job(job_id) or {}
+
+    def _update_job(self, job_id: str, **fields: Any) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return
+            job.update(fields)
+            self._save_job_unlocked(job)
+
+    def _is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancel_requested
+
+    def _spawn(self, args: List[str], env: Optional[Dict[str, str]] = None, log_file: Optional[Path] = None) -> subprocess.Popen:
+        proc_env = os.environ.copy()
+        proc_env["PYTHONIOENCODING"] = "utf-8"
+        if env:
+            proc_env.update(env)
+        stdout_target = open(log_file, "ab") if log_file else subprocess.PIPE
+        kwargs: Dict[str, Any] = {
+            "cwd": str(self.repo_root),
+            "env": proc_env,
+            "stdout": stdout_target,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        proc = subprocess.Popen(args, **kwargs)
+        proc._vg_log_handle = stdout_target if log_file else None  # type: ignore[attr-defined]
+        with self._lock:
+            self._active_procs.append(proc)
+        return proc
+
+    def _wait_procs(
+        self,
+        job_id: str,
+        procs: List[subprocess.Popen],
+        log_path: Optional[Path],
+        stage_name: str,
+        parse_epoch: bool = False,
+        total_epoch: int = 200,
+    ) -> None:
+        try:
+            while True:
+                if self._is_cancelled():
+                    for p in procs:
+                        terminate_process_tree(p)
+                    raise InterruptedError("任务已被管理员取消")
+                alive = [p for p in procs if p.poll() is None]
+                if log_path and log_path.is_file():
+                    tail = _tail_text(log_path, 6000)
+                    updates: Dict[str, Any] = {"log_tail": tail}
+                    if parse_epoch and total_epoch > 0:
+                        matches = EPOCH_RE.findall(tail)
+                        if matches:
+                            ep = min(int(matches[-1]), total_epoch)
+                            pct = 20 + int((ep / max(total_epoch, 1)) * 65)
+                            updates["current_epoch"] = ep
+                            updates["progress_pct"] = min(85, max(20, pct))
+                            updates["stage_message"] = f"模型训练中（Epoch {ep}/{total_epoch}）"
+                    self._update_job(job_id, **updates)
+                if not alive:
+                    break
+                time.sleep(2.0)
+
+            for p in procs:
+                rc = p.returncode
+                if rc != 0:
+                    tail = _tail_text(log_path, 4000) if log_path else ""
+                    if not tail and p.stdout:
+                        try:
+                            tail = p.stdout.read().decode("utf-8", errors="replace")[-4000:]
+                        except Exception:
+                            pass
+                    raise RuntimeError(f"{stage_name} 进程异常退出 (exit={rc}): {tail[-800:]}")
+        finally:
+            for p in procs:
+                fh = getattr(p, "_vg_log_handle", None)
+                if fh is not None:
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+            with self._lock:
+                for p in procs:
+                    if p in self._active_procs:
+                        self._active_procs.remove(p)
+
+    def _prepare_filelist_and_config(
+        self,
+        exp_name: str,
+        sr: str,
+        if_f0: bool,
+        version: str,
+        speaker_id: int,
+    ) -> None:
+        exp_dir = self.repo_root / "logs" / exp_name
+        gt_wavs_dir = exp_dir / "0_gt_wavs"
+        feature_dir = exp_dir / ("3_feature256" if version == "v1" else "3_feature768")
+        if not gt_wavs_dir.is_dir() or not feature_dir.is_dir():
+            raise RuntimeError("预处理或特征提取输出目录缺失，无法生成 filelist.txt")
+
+        names = {p.stem for p in gt_wavs_dir.iterdir() if p.is_file()} & {
+            p.stem for p in feature_dir.iterdir() if p.is_file()
+        }
+        f0_dir = exp_dir / "2a_f0"
+        f0nsf_dir = exp_dir / "2b-f0nsf"
+        if if_f0:
+            if not f0_dir.is_dir() or not f0nsf_dir.is_dir():
+                raise RuntimeError("F0 特征目录缺失")
+            names &= {p.name.split(".")[0] for p in f0_dir.iterdir() if p.is_file()}
+            names &= {p.name.split(".")[0] for p in f0nsf_dir.iterdir() if p.is_file()}
+
+        if not names:
+            raise RuntimeError("没有可用于训练的有效音频切片，请检查干声是否静音或过短")
+
+        def _esc(p: Path) -> str:
+            return str(p).replace("\\", "\\\\")
+
+        opt: List[str] = []
+        for name in sorted(names):
+            if if_f0:
+                opt.append(
+                    f"{_esc(gt_wavs_dir)}/{name}.wav|{_esc(feature_dir)}/{name}.npy|"
+                    f"{_esc(f0_dir)}/{name}.wav.npy|{_esc(f0nsf_dir)}/{name}.wav.npy|{speaker_id}"
+                )
+            else:
+                opt.append(f"{_esc(gt_wavs_dir)}/{name}.wav|{_esc(feature_dir)}/{name}.npy|{speaker_id}")
+
+        fea_dim = 256 if version == "v1" else 768
+        now_s = str(self.repo_root)
+        mute_wav = self.repo_root / "logs" / "mute" / "0_gt_wavs" / f"mute{sr}.wav"
+        if mute_wav.is_file():
+            for _ in range(2):
+                if if_f0:
+                    opt.append(
+                        f"{now_s}/logs/mute/0_gt_wavs/mute{sr}.wav|{now_s}/logs/mute/3_feature{fea_dim}/mute.npy|"
+                        f"{now_s}/logs/mute/2a_f0/mute.wav.npy|{now_s}/logs/mute/2b-f0nsf/mute.wav.npy|{speaker_id}"
+                    )
+                else:
+                    opt.append(
+                        f"{now_s}/logs/mute/0_gt_wavs/mute{sr}.wav|{now_s}/logs/mute/3_feature{fea_dim}/mute.npy|{speaker_id}"
+                    )
+
+        random.shuffle(opt)
+        (exp_dir / "filelist.txt").write_text("\n".join(opt), encoding="utf-8")
+
+        cfg_rel = f"v1/{sr}.json" if (version == "v1" or sr == "40k") else f"v2/{sr}.json"
+        cfg_src = self.repo_root / "configs" / cfg_rel
+        if not cfg_src.is_file():
+            raise FileNotFoundError(f"缺少 RVC 训练配置文件: {cfg_src}")
+        cfg_data = json.loads(cfg_src.read_text(encoding="utf-8"))
+        cfg_data.pop("speaker_info", None)
+        (exp_dir / "config.json").write_text(
+            json.dumps(cfg_data, ensure_ascii=False, indent=4, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    def _run_job_thread(self, job_id: str, sample_audio_path: Path) -> None:
+        stage = "PREPROCESSING"
+        try:
+            job = self.get_job(job_id)
+            assert job is not None
+            exp_name = job["exp_name"]
+            tc = job["train_config"] or {}
+            oc = job["onnx_config"] or {}
+
+            sr = str(tc.get("sampleRate", tc.get("sample_rate", "40k"))).lower()
+            if sr not in SR_MAP:
+                sr = "40k"
+            sr_hz = SR_MAP[sr]
+            version = str(tc.get("version", "v2")).lower()
+            if_f0 = bool(tc.get("ifF0", tc.get("if_f0", True)))
+            f0_method = str(tc.get("f0Method", tc.get("f0_method", "rmvpe"))).lower()
+            cpu_threads = int(tc.get("cpuThreads", tc.get("cpu_threads", 6)))
+            total_epoch = int(tc.get("totalEpoch", tc.get("total_epoch", 200)))
+            save_every_epoch = int(tc.get("saveEveryEpoch", tc.get("save_every_epoch", 5)))
+            batch_size = int(tc.get("batchSize", tc.get("batch_size", 20)))
+            speaker_id = int(tc.get("speakerId", tc.get("speaker_id", 0)))
+            gpus = str(tc.get("gpus", "0")).strip()
+            gpus_rmvpe = str(tc.get("gpusRmvpe", tc.get("gpus_rmvpe", "0-0"))).strip()
+            save_latest = bool(tc.get("saveLatestOnly", tc.get("save_latest_only", True)))
+            cache_gpu = bool(tc.get("cacheGpu", tc.get("cache_gpu", False)))
+            save_small = bool(tc.get("saveSmallWeights", tc.get("save_small_weights", False)))
+            prefix = "assets/pretrained_v2/" if version == "v2" else "assets/pretrained/"
+            f0_tag = "f0" if if_f0 else ""
+            pretrained_g = str(tc.get("pretrainedG", "") or f"{prefix}{f0_tag}G{sr}.pth").strip()
+            pretrained_d = str(tc.get("pretrainedD", "") or f"{prefix}{f0_tag}D{sr}.pth").strip()
+
+            has_gpu = bool(query_gpu_info())
+            is_half = "True" if has_gpu else "False"
+            device_str = "cuda" if has_gpu else "cpu"
+
+            exp_dir = self.repo_root / "logs" / exp_name
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            trainset_dir = sample_audio_path.parent
+
+            # Stage 1: 数据切分预处理
+            stage = "PREPROCESSING"
+            self._update_job(job_id, status="PREPROCESSING", stage_message="Stage 1/4: 干声切分与重采样预处理...", progress_pct=6)
+            prep_log = exp_dir / "preprocess.log"
+            prep_log.write_text("", encoding="utf-8")
+            p_prep = self._spawn(
+                [
+                    self.python_exe,
+                    "train/preprocess.py",
+                    str(trainset_dir),
+                    str(sr_hz),
+                    str(cpu_threads),
+                    str(exp_dir),
+                    "False",
+                    "3.7",
+                ],
+                log_file=prep_log,
+            )
+            self._wait_procs(job_id, [p_prep], prep_log, "数据切分")
+
+            # Stage 2: F0 与 HuBERT 特征提取
+            stage = "EXTRACTING"
+            self._update_job(job_id, status="EXTRACTING", stage_message="Stage 2/4: 提取音高 F0 与 HuBERT 特征...", progress_pct=14)
+            feat_log = exp_dir / "extract_f0_feature.log"
+            feat_log.write_text("", encoding="utf-8")
+
+            if if_f0:
+                rmvpe_devs = [g for g in gpus_rmvpe.split("-") if g != ""] if has_gpu else []
+                f0_procs: List[subprocess.Popen] = []
+                if f0_method == "pm" or not rmvpe_devs:
+                    f0_procs.append(
+                        self._spawn(
+                            [self.python_exe, "train/dataset/extract_f0.py", "cpu", str(exp_dir), str(cpu_threads), f0_method],
+                            log_file=feat_log,
+                        )
+                    )
+                else:
+                    cnt = len(rmvpe_devs)
+                    for idx, g in enumerate(rmvpe_devs):
+                        f0_procs.append(
+                            self._spawn(
+                                [
+                                    self.python_exe,
+                                    "train/dataset/extract_f0.py",
+                                    "cuda",
+                                    str(cnt),
+                                    str(idx),
+                                    str(g),
+                                    str(exp_dir),
+                                    is_half,
+                                ],
+                                log_file=feat_log,
+                            )
+                        )
+                self._wait_procs(job_id, f0_procs, feat_log, "F0 提取")
+
+            feat_gpus = [g for g in gpus.split("-") if g != ""] if has_gpu else []
+            hub_procs: List[subprocess.Popen] = []
+            if feat_gpus:
+                cnt = len(feat_gpus)
+                for idx, g in enumerate(feat_gpus):
+                    hub_procs.append(
+                        self._spawn(
+                            [
+                                self.python_exe,
+                                "train/dataset/extract_hubert_feature.py",
+                                device_str,
+                                str(cnt),
+                                str(idx),
+                                str(g),
+                                str(exp_dir),
+                                version,
+                                is_half,
+                            ],
+                            log_file=feat_log,
+                        )
+                    )
+            else:
+                hub_procs.append(
+                    self._spawn(
+                        [
+                            self.python_exe,
+                            "train/dataset/extract_hubert_feature.py",
+                            "cpu",
+                            "1",
+                            "0",
+                            str(exp_dir),
+                            version,
+                            "False",
+                        ],
+                        log_file=feat_log,
+                    )
+                )
+            self._wait_procs(job_id, hub_procs, feat_log, "HuBERT 特征提取")
+
+            # Stage 3: RVC v2 训练 -> .pth
+            stage = "TRAINING"
+            self._update_job(
+                job_id,
+                status="TRAINING",
+                stage_message=f"Stage 3/4: 启动 RVC v2 训练 (0/{total_epoch} Epoch)...",
+                progress_pct=20,
+            )
+            self._prepare_filelist_and_config(exp_name, sr, if_f0, version, speaker_id)
+            train_log = exp_dir / "train.log"
+            train_log.write_text("", encoding="utf-8")
+
+            train_cmd = [
+                self.python_exe,
+                "train/train.py",
+                "-e", exp_name,
+                "-sr", sr,
+                "-f0", "1" if if_f0 else "0",
+                "-bs", str(batch_size),
+                "-te", str(total_epoch),
+                "-se", str(save_every_epoch),
+                "-l", "1" if save_latest else "0",
+                "-c", "1" if cache_gpu else "0",
+                "-sw", "1" if save_small else "0",
+                "-v", version,
+            ]
+            if gpus and has_gpu:
+                train_cmd.extend(["-g", gpus])
+            if pretrained_g:
+                train_cmd.extend(["-pg", pretrained_g])
+            if pretrained_d:
+                train_cmd.extend(["-pd", pretrained_d])
+
+            p_train = self._spawn(train_cmd, log_file=train_log)
+            self._wait_procs(job_id, [p_train], train_log, "模型训练", parse_epoch=True, total_epoch=total_epoch)
+
+            pth_path = self.repo_root / "assets" / "weights" / f"{exp_name}.pth"
+            if not pth_path.is_file():
+                candidates = sorted(
+                    (self.repo_root / "assets" / "weights").glob(f"{exp_name}*.pth"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if not candidates:
+                    raise FileNotFoundError(f"训练结束但未在 assets/weights/ 找到 {exp_name}.pth")
+                pth_path = candidates[0]
+
+            # Stage 4: .pth -> FP32 generator.onnx + manifest.json
+            stage = "EXPORTING_ONNX"
+            self._update_job(
+                job_id,
+                status="EXPORTING_ONNX",
+                stage_message="Stage 4/4: 导出单文件 FP32 generator.onnx 并校验数值一致性...",
+                current_epoch=total_epoch,
+                progress_pct=88,
+            )
+            export_dir = self.exports_dir / exp_name
+            export_dir.mkdir(parents=True, exist_ok=True)
+            onnx_log = export_dir / "export_onnx.log"
+            onnx_log.write_text("", encoding="utf-8")
+
+            verify_eq = bool(oc.get("verifyEquivalence", oc.get("verify_equivalence", True)))
+            dynamic_frames = bool(oc.get("dynamicFrames", oc.get("dynamic_frames", True)))
+            bundle_id = f"rvc-v2-u{job['user_id']}-vm{job['voice_model_id']}-{sr}"
+            onnx_cmd = [
+                self.python_exe,
+                "compute_agent/pth_to_onnx.py",
+                "--pth", str(pth_path),
+                "--out", str(export_dir),
+                "--bundle-id", bundle_id,
+            ]
+            if not dynamic_frames:
+                onnx_cmd.append("--static-frames")
+            if not verify_eq:
+                onnx_cmd.append("--skip-verify")
+
+            p_onnx = self._spawn(onnx_cmd, log_file=onnx_log)
+            self._wait_procs(job_id, [p_onnx], onnx_log, "ONNX 导出")
+
+            gen_path = export_dir / "generator.onnx"
+            man_path = export_dir / "manifest.json"
+            if not gen_path.is_file() or not man_path.is_file():
+                raise FileNotFoundError("ONNX 导出脚本已退出但缺少 generator.onnx 或 manifest.json")
+
+            artifacts = {
+                "generator_onnx": {
+                    "filename": "generator.onnx",
+                    "sha256": sha256_file(gen_path),
+                    "size_bytes": gen_path.stat().st_size,
+                    "download_path": f"/api/v1/jobs/{job_id}/artifacts/generator.onnx",
+                },
+                "manifest_json": {
+                    "filename": "manifest.json",
+                    "sha256": sha256_file(man_path),
+                    "size_bytes": man_path.stat().st_size,
+                    "download_path": f"/api/v1/jobs/{job_id}/artifacts/manifest.json",
+                },
+            }
+            self._update_job(
+                job_id,
+                status="READY_FOR_DOWNLOAD",
+                stage_message="训练与 FP32 ONNX 导出完成，等待业务后台拉取落盘",
+                progress_pct=96,
+                artifacts=artifacts,
+                finished_at=int(time.time()),
+            )
+        except InterruptedError as exc:
+            self._update_job(
+                job_id,
+                status="CANCELLED",
+                stage_message="任务已取消",
+                error_stage=stage,
+                error_message=str(exc),
+                finished_at=int(time.time()),
+            )
+        except Exception as exc:
+            self._update_job(
+                job_id,
+                status="FAILED",
+                stage_message=f"阶段 {stage} 失败",
+                error_stage=stage,
+                error_message=str(exc)[:1000],
+                log_tail=traceback.format_exc()[-4000:],
+                finished_at=int(time.time()),
+            )
+        finally:
+            with self._lock:
+                if self._active_job_id == job_id:
+                    self._active_job_id = None
+                    self._active_exp_name = None
+                    self._active_procs = []
+                    self._cancel_requested = False

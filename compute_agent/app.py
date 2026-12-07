@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""
+FastAPI Compute Agent for myrvc (compatible with FastAPI 0.88~0.139 & Pydantic v1/v2).
+Provides HMAC-authenticated training orchestration, FP32 ONNX export, artifact download,
+WebUI lifecycle switch, and disk cache cleanup APIs.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from compute_agent.auth import AgentAuthConfig, HmacVerifier
+from compute_agent.cache_cleaner import CacheCleaner, validate_managed_exp_name
+from compute_agent.job_runner import TrainingJobRunner, query_gpu_info
+from compute_agent.webui_manager import WebUiProcessManager
+
+
+class WebUiToggleReq(BaseModel):
+    enable: bool
+
+
+class CacheCleanupReq(BaseModel):
+    mode: str = "job"  # "job" | "all_idle"
+    exp_name: Optional[str] = None
+    keep_exp_names: Optional[List[str]] = None
+    remove_weights: bool = True
+    remove_exports: bool = True
+    clean_temp: bool = True
+    temp_max_age_sec: int = 3600
+
+
+def create_app(
+    repo_root: Optional[Path] = None,
+    python_exe: Optional[str] = None,
+    auth_config: Optional[AgentAuthConfig] = None,
+    webui_port: int = 7897,
+    default_enable_webui: bool = True,
+) -> FastAPI:
+    root = Path(repo_root or Path(__file__).resolve().parent.parent).resolve()
+    py_exe = python_exe or sys.executable
+    verifier = HmacVerifier(auth_config or AgentAuthConfig.from_env())
+    webui_mgr = WebUiProcessManager(
+        repo_root=root,
+        python_exe=py_exe,
+        webui_port=webui_port,
+        default_enabled=default_enable_webui,
+    )
+    runner = TrainingJobRunner(repo_root=root, python_exe=py_exe)
+    cleaner = CacheCleaner(repo_root=root)
+
+    app = FastAPI(title="VocalGenie myrvc Compute Agent", version="1.0.0")
+    app.state.webui_manager = webui_mgr
+    app.state.job_runner = runner
+    app.state.cache_cleaner = cleaner
+
+    async def auth_json(request: Request) -> None:
+        await verifier.verify(request, stream_body=False)
+
+    async def auth_stream(request: Request) -> None:
+        await verifier.verify(request, stream_body=True)
+
+    @app.on_event("startup")
+    def _on_startup() -> None:
+        if os.environ.get("VG_AGENT_SKIP_WEBUI_AUTOSTART") != "1":
+            webui_mgr.ensure_synced()
+
+    @app.on_event("shutdown")
+    def _on_shutdown() -> None:
+        webui_mgr.shutdown()
+
+    @app.get("/api/v1/health", dependencies=[Depends(auth_json)])
+    def health() -> Dict[str, Any]:
+        active_exps = runner.active_exp_names()
+        disk = cleaner.get_disk_and_cache_stats(active_exp_names=active_exps)
+        return {
+            "status": "BUSY" if runner.is_busy() else "ONLINE",
+            "active_job_id": runner.active_job_id(),
+            "active_exp_names": sorted(active_exps),
+            "enable_webui": webui_mgr.enabled,
+            "webui_running": webui_mgr.is_running(),
+            "webui_port": webui_mgr.webui_port,
+            "gpus": query_gpu_info(),
+            "disk_total_bytes": disk["disk_total_bytes"],
+            "disk_free_bytes": disk["disk_free_bytes"],
+            "cache_size_bytes": disk["cache_size_bytes"],
+            "cache_breakdown": disk["breakdown"],
+        }
+
+    @app.post("/api/v1/system/webui", dependencies=[Depends(auth_json)])
+    def toggle_webui(req: WebUiToggleReq) -> Dict[str, Any]:
+        return webui_mgr.set_enabled(req.enable)
+
+    @app.post("/api/v1/jobs/train", dependencies=[Depends(auth_stream)])
+    async def start_train_job(request: Request) -> Dict[str, Any]:
+        raw_spec_b64 = (request.headers.get("X-VG-Job-Spec") or "").strip()
+        if not raw_spec_b64:
+            raise HTTPException(status_code=400, detail="Missing X-VG-Job-Spec header")
+        try:
+            spec = json.loads(base64.b64decode(raw_spec_b64).decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid X-VG-Job-Spec header: {exc}")
+
+        try:
+            exp_name = validate_managed_exp_name(spec.get("exp_name", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if runner.is_busy():
+            raise HTTPException(status_code=409, detail=f"Compute node is BUSY (active_job_id={runner.active_job_id()})")
+
+        raw_fname = spec.get("filename") or request.headers.get("X-VG-Filename") or "sample.wav"
+        orig_name = str(raw_fname).replace("\\", "/").rsplit("/", 1)[-1]
+        ext = os.path.splitext(orig_name)[1].lower() or ".wav"
+        upload_dir = root / "logs" / exp_name / "uploaded_audio"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = upload_dir / f"source{ext}"
+        written = 0
+        with dest_path.open("wb") as out:
+            async for chunk in request.stream():
+                if chunk:
+                    out.write(chunk)
+                    written += len(chunk)
+        if written == 0:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Empty sample audio body")
+
+        try:
+            job = runner.submit_job(
+                exp_name=exp_name,
+                voice_model_id=int(spec.get("voice_model_id", 0)),
+                user_id=int(spec.get("user_id", 0)),
+                sample_audio_path=dest_path,
+                train_config=spec.get("train_config") or {},
+                onnx_config=spec.get("onnx_config") or {},
+            )
+            return job
+        except RuntimeError as exc:
+            if str(exc).startswith("BUSY:"):
+                raise HTTPException(status_code=409, detail=str(exc))
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    @app.get("/api/v1/jobs/{remote_job_id}", dependencies=[Depends(auth_json)])
+    def get_job_status(remote_job_id: str) -> Dict[str, Any]:
+        job = runner.get_job(remote_job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job not found: {remote_job_id}")
+        return job
+
+    @app.post("/api/v1/jobs/{remote_job_id}/cancel", dependencies=[Depends(auth_json)])
+    def cancel_job(remote_job_id: str) -> Dict[str, Any]:
+        try:
+            return runner.cancel_job(remote_job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Job not found: {remote_job_id}")
+
+    @app.get("/api/v1/jobs/{remote_job_id}/artifacts/{filename}", dependencies=[Depends(auth_stream)])
+    def download_artifact(remote_job_id: str, filename: str) -> FileResponse:
+        path = runner.get_artifact_path(remote_job_id, filename)
+        if not path:
+            raise HTTPException(status_code=404, detail=f"Artifact not available: {filename}")
+        media_type = "application/json" if filename.endswith(".json") else "application/octet-stream"
+        return FileResponse(path=str(path), filename=filename, media_type=media_type)
+
+    @app.get("/api/v1/cache/stats", dependencies=[Depends(auth_json)])
+    def cache_stats() -> Dict[str, Any]:
+        return cleaner.get_disk_and_cache_stats(active_exp_names=runner.active_exp_names())
+
+    @app.post("/api/v1/cache/cleanup", dependencies=[Depends(auth_json)])
+    def cache_cleanup(req: CacheCleanupReq) -> Dict[str, Any]:
+        active = runner.active_exp_names()
+        mode = (req.mode or "job").strip().lower()
+        try:
+            if mode == "job":
+                if not req.exp_name:
+                    raise HTTPException(status_code=400, detail="exp_name is required for mode=job")
+                return cleaner.cleanup_job(
+                    exp_name=req.exp_name,
+                    active_exp_names=active,
+                    remove_weights=req.remove_weights,
+                    remove_exports=req.remove_exports,
+                    clean_temp=req.clean_temp,
+                    temp_max_age_sec=req.temp_max_age_sec,
+                )
+            if mode == "all_idle":
+                return cleaner.cleanup_all_idle(
+                    active_exp_names=active,
+                    keep_exp_names=req.keep_exp_names,
+                    remove_weights=req.remove_weights,
+                    remove_exports=req.remove_exports,
+                    clean_temp=req.clean_temp,
+                    temp_max_age_sec=req.temp_max_age_sec,
+                )
+            raise HTTPException(status_code=400, detail=f"Unsupported cleanup mode: {mode}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    return app

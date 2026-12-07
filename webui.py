@@ -960,17 +960,32 @@ def stop_preprocess_dataset():
 
 def uploaded_file_info(item):
     path = getattr(item, "name", item)
-    name = getattr(item, "orig_name", None) or os.path.basename(str(path))
-    return str(path), os.path.basename(str(name))
+    raw_name = getattr(item, "orig_name", None) or str(path)
+    # 兼容 Windows 浏览器向 Linux 服务端提交含反斜杠路径的情况
+    clean_name = str(raw_name).replace("\\", "/").rsplit("/", 1)[-1]
+    return str(path), clean_name
+
+
+def validate_safe_exp_name(exp_name):
+    if not exp_name:
+        return i18n("请先在 step1 填写实验名")
+    if exp_name.lower() == "mute":
+        return i18n("实验名不能使用系统保留名称 mute")
+    if exp_name in (".", "..") or any(ch in exp_name for ch in ('/', '\\', ':', '*', '?', '"', '<', '>', '|')) or ".." in exp_name:
+        return i18n("实验名包含非法路径字符，请勿包含斜杠或 ..")
+    logs_root = os.path.abspath(os.path.join(now_dir, "logs"))
+    target = os.path.abspath(os.path.join(logs_root, exp_name))
+    if os.path.commonpath([logs_root, target]) != logs_root or target == logs_root:
+        return i18n("实验名超出 logs 目录范围")
+    return None
 
 
 def save_uploaded_trainset(files, exp_dir):
     """把浏览器上传的音频复制到实验目录，并返回可直接用于训练的服务端路径。"""
     exp_name = str(exp_dir or "").strip()
-    if not exp_name:
-        return gr.Textbox.update(), format_status(
-            "上传音频", "失败", i18n("请先在 step1 填写实验名")
-        )
+    err = validate_safe_exp_name(exp_name)
+    if err:
+        return gr.Textbox.update(), format_status("上传音频", "失败", err)
     if not files:
         return gr.Textbox.update(), format_status(
             "上传音频", "失败", i18n("请先选择本机音频文件")

@@ -25,6 +25,9 @@ assets/pymss_weights/*.ckpt
 logs/
 opt/
 TEMP/
+exports/
+compute_agent_jobs/
+agent_state.json
 .model-downloads/
 
 # 二进制工具

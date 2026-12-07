@@ -7,8 +7,12 @@ cd /d "%SCRIPT_DIR%"
 
 rem 优先使用仓库内的 .venv，其次兼容整合包自带的 runtime
 set "PYTHON_EXE="
+set "PYTHON_FLAGS="
 if exist "%SCRIPT_DIR%\.venv\Scripts\python.exe" set "PYTHON_EXE=%SCRIPT_DIR%\.venv\Scripts\python.exe"
-if not defined PYTHON_EXE if exist "%SCRIPT_DIR%\runtime\python.exe" set "PYTHON_EXE=%SCRIPT_DIR%\runtime\python.exe"
+if not defined PYTHON_EXE if exist "%SCRIPT_DIR%\runtime\python.exe" (
+    set "PYTHON_EXE=%SCRIPT_DIR%\runtime\python.exe"
+    set "PYTHON_FLAGS=-I"
+)
 
 if not defined PYTHON_EXE (
     echo 未找到可用的 Python 环境。
@@ -23,5 +27,5 @@ set "PATH=%SCRIPT_DIR%\.venv\Scripts;%SCRIPT_DIR%\runtime;%PATH%"
 set "GRADIO_ANALYTICS_ENABLED=False"
 set "NO_PROXY=localhost,127.0.0.1,::1,%NO_PROXY%"
 echo 首次启动程序可能需要耐心等待20秒
-"%PYTHON_EXE%" webui.py --pycmd "%PYTHON_EXE%" --port 7897
+"%PYTHON_EXE%" %PYTHON_FLAGS% webui.py --pycmd "%PYTHON_EXE%" --port 7897
 pause
