@@ -98,7 +98,7 @@ def main() -> int:
         f"[ComputeAgent] Starting on http://{args.host}:{args.port} | "
         f"key_id={args.api_key_id} | enable_webui={app.state.webui_manager.enabled} (port {args.webui_port})"
     )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_keep_alive=30)
     return 0
 
 

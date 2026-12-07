@@ -285,6 +285,9 @@ class TrainingJobRunner:
     ) -> subprocess.Popen:
         proc_env = os.environ.copy()
         proc_env["PYTHONIOENCODING"] = "utf-8"
+        # 离线批处理（F0/HuBERT 特征提取、训练、ONNX 导出）关闭 CUDA Graph，
+        # 避免变长切片反复捕获图引发显存膨胀及 Windows TCC/CUDA 11.8 驱动死锁。
+        proc_env.setdefault("RVC_CUDA_GRAPH", "0")
         if env:
             proc_env.update(env)
         stdout_target = open(console_log, "ab") if console_log else subprocess.DEVNULL
@@ -525,8 +528,10 @@ class TrainingJobRunner:
             feat_log.write_text("", encoding="utf-8")
 
             if if_f0:
-                rmvpe_devs = [g for g in gpus_rmvpe.split("-") if g != ""] if has_gpu else []
+                # 同一张物理卡去重（例如历史配置遗留的 "0-0" -> ["0"]），避免同卡并发两个 RMVPE CUDA 进程引发驱动自旋死锁
+                rmvpe_devs = list(dict.fromkeys(g.strip() for g in gpus_rmvpe.split("-") if g.strip())) if has_gpu else []
                 f0_procs: List[subprocess.Popen] = []
+                f0_fallback_log = feat_console
                 if f0_method == "pm" or not rmvpe_devs:
                     f0_procs.append(
                         self._spawn(
@@ -537,6 +542,9 @@ class TrainingJobRunner:
                 else:
                     cnt = len(rmvpe_devs)
                     for idx, g in enumerate(rmvpe_devs):
+                        f0_log_i = exp_dir / f"agent_f0_{idx}.log"
+                        if idx == 0:
+                            f0_fallback_log = f0_log_i
                         f0_procs.append(
                             self._spawn(
                                 [
@@ -549,16 +557,20 @@ class TrainingJobRunner:
                                     str(exp_dir),
                                     is_half,
                                 ],
-                                console_log=exp_dir / f"agent_f0_{idx}.log",
+                                console_log=f0_log_i,
                             )
                         )
-                self._wait_procs(job_id, f0_procs, feat_log, "F0 提取", fallback_log=feat_console)
+                self._wait_procs(job_id, f0_procs, feat_log, "F0 提取", fallback_log=f0_fallback_log)
 
-            feat_gpus = [g for g in gpus.split("-") if g != ""] if has_gpu else []
+            feat_gpus = list(dict.fromkeys(g.strip() for g in gpus.split("-") if g.strip())) if has_gpu else []
             hub_procs: List[subprocess.Popen] = []
+            hub_fallback_log = feat_console
             if feat_gpus:
                 cnt = len(feat_gpus)
                 for idx, g in enumerate(feat_gpus):
+                    hub_log_i = exp_dir / f"agent_hubert_{idx}.log"
+                    if idx == 0:
+                        hub_fallback_log = hub_log_i
                     hub_procs.append(
                         self._spawn(
                             [
@@ -572,7 +584,7 @@ class TrainingJobRunner:
                                 version,
                                 is_half,
                             ],
-                            console_log=exp_dir / f"agent_hubert_{idx}.log",
+                            console_log=hub_log_i,
                         )
                     )
             else:
@@ -591,7 +603,7 @@ class TrainingJobRunner:
                         console_log=feat_console,
                     )
                 )
-            self._wait_procs(job_id, hub_procs, feat_log, "HuBERT 特征提取", fallback_log=feat_console)
+            self._wait_procs(job_id, hub_procs, feat_log, "HuBERT 特征提取", fallback_log=hub_fallback_log)
 
             # Stage 3: RVC v2 训练 -> .pth
             stage = "TRAINING"
