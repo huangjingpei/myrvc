@@ -13,6 +13,7 @@ myrvc 算力节点统一启动入口（FastAPI Compute Agent + 受控 WebUI 开�
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import subprocess
 import sys
@@ -26,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from compute_agent.app import create_app
 from compute_agent.auth import AgentAuthConfig
+from compute_agent.process_guard import is_tcp_port_in_use
 
 
 def main() -> int:
@@ -45,6 +47,15 @@ def main() -> int:
     if not args.api_secret:
         print(
             "[ERROR] 必须通过 --api-secret 或环境变量 VG_AGENT_API_SECRET 配置 HMAC 鉴权密钥！",
+            file=sys.stderr,
+        )
+        return 1
+
+    if is_tcp_port_in_use(args.host, args.port):
+        print(
+            f"[ERROR] 端口 {args.host}:{args.port} 已被占用，无法重复启动 Compute Agent。\n"
+            f"        请检查是否已有另一个 go-compute-agent.bat 窗口在运行，或执行：\n"
+            f"        netstat -ano | findstr :{args.port}",
             file=sys.stderr,
         )
         return 1
@@ -72,9 +83,9 @@ def main() -> int:
         default_enable_webui=default_webui,
     )
     if args.disable_webui:
-        app.state.webui_manager.set_enabled(False)
+        app.state.webui_manager.set_enabled(False, apply_now=False)
     elif args.enable_webui:
-        app.state.webui_manager.set_enabled(True)
+        app.state.webui_manager.set_enabled(True, apply_now=False)
 
     try:
         probe = subprocess.run(
@@ -114,7 +125,15 @@ def main() -> int:
         f"[ComputeAgent] Starting on http://{args.host}:{args.port} | "
         f"key_id={args.api_key_id} | enable_webui={app.state.webui_manager.enabled} (port {args.webui_port})"
     )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info", timeout_keep_alive=30)
+    run_kwargs = {
+        "host": args.host,
+        "port": args.port,
+        "log_level": "info",
+        "timeout_keep_alive": 30,
+    }
+    if "timeout_graceful_shutdown" in inspect.signature(uvicorn.Config.__init__).parameters:
+        run_kwargs["timeout_graceful_shutdown"] = 10
+    uvicorn.run(app, **run_kwargs)
     return 0
 
 

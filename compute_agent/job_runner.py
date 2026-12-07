@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from compute_agent.cache_cleaner import validate_managed_exp_name
+from compute_agent.process_guard import assign_child_to_kill_on_close
 from compute_agent.webui_manager import terminate_process_tree
 
 SR_MAP = {"32k": 32000, "40k": 40000, "48k": 48000}
@@ -363,6 +364,7 @@ class TrainingJobRunner:
             kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(args, **kwargs)
+            assign_child_to_kill_on_close(proc)
         except Exception:
             if console_log and stdout_target is not subprocess.DEVNULL:
                 try:

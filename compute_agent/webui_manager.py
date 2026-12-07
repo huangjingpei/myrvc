@@ -9,7 +9,13 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+from compute_agent.process_guard import (
+    assign_child_to_kill_on_close,
+    is_pid_running,
+    kill_stale_managed_webui_pid,
+)
 
 
 def terminate_process_tree(proc: subprocess.Popen) -> None:
@@ -74,7 +80,11 @@ class WebUiProcessManager:
                 pass
         return bool(default_enabled)
 
-    def _persist_state(self) -> None:
+    def _persist_state(
+        self,
+        webui_pid: Optional[int] = None,
+        preserve_pids: bool = False,
+    ) -> None:
         data: Dict[str, Any] = {}
         if self.state_file.is_file():
             try:
@@ -83,7 +93,41 @@ class WebUiProcessManager:
                 data = {}
         data["enable_webui"] = self._enabled
         data["webui_port"] = self.webui_port
+        if not preserve_pids:
+            data["agent_pid"] = os.getpid() if webui_pid else None
+            data["webui_pid"] = int(webui_pid) if webui_pid else None
         self.state_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def _load_recorded_pids(self) -> Tuple[Optional[int], Optional[int]]:
+        if not self.state_file.is_file():
+            return None, None
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            raw_agent = data.get("agent_pid")
+            raw_webui = data.get("webui_pid")
+            return (
+                int(raw_agent) if raw_agent else None,
+                int(raw_webui) if raw_webui else None,
+            )
+        except Exception:
+            return None, None
+
+    def _cleanup_stale_recorded_webui_locked(self) -> None:
+        recorded_agent_pid, recorded_webui_pid = self._load_recorded_pids()
+        if not recorded_webui_pid:
+            return
+        if (
+            recorded_agent_pid
+            and recorded_agent_pid != os.getpid()
+            and is_pid_running(recorded_agent_pid)
+        ):
+            print(
+                f"[WARN] agent_state.json 中的 webui_pid={recorded_webui_pid} 归属于仍在运行的"
+                f" ComputeAgent(pid={recorded_agent_pid})，跳过自动清理。",
+                file=sys.stderr,
+            )
+            return
+        kill_stale_managed_webui_pid(recorded_webui_pid, self.webui_port)
 
     @property
     def enabled(self) -> bool:
@@ -102,14 +146,16 @@ class WebUiProcessManager:
                 self._stop_locked()
             return self._proc is not None and self._proc.poll() is None
 
-    def set_enabled(self, enable: bool) -> Dict[str, Any]:
+    def set_enabled(self, enable: bool, apply_now: bool = True) -> Dict[str, Any]:
         with self._lock:
             self._enabled = bool(enable)
-            self._persist_state()
-            if self._enabled:
-                self._start_locked()
-            else:
-                self._stop_locked()
+            cur_pid = self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None
+            self._persist_state(cur_pid, preserve_pids=not apply_now and cur_pid is None)
+            if apply_now:
+                if self._enabled:
+                    self._start_locked()
+                else:
+                    self._stop_locked()
             return {
                 "enable_webui": self._enabled,
                 "webui_running": self._proc is not None and self._proc.poll() is None,
@@ -119,6 +165,8 @@ class WebUiProcessManager:
     def _start_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
             return
+        # 若上次旧版进程非正常退出残留了受控 webui.py PID，先安全校验命令行且确认旧父进程已退出后再清理，避免 7897 端口冲突
+        self._cleanup_stale_recorded_webui_locked()
         webui_script = self.repo_root / "webui.py"
         if not webui_script.is_file():
             return
@@ -144,11 +192,19 @@ class WebUiProcessManager:
         else:
             kwargs["start_new_session"] = True
         self._proc = subprocess.Popen(cmd, **kwargs)
+        assign_child_to_kill_on_close(self._proc)
+        self._persist_state(self._proc.pid)
 
     def _stop_locked(self) -> None:
         if self._proc is not None:
             terminate_process_tree(self._proc)
             self._proc = None
+        self._cleanup_stale_recorded_webui_locked()
+        if self.repo_root.is_dir():
+            try:
+                self._persist_state(None)
+            except OSError:
+                pass
 
     def shutdown(self) -> None:
         with self._lock:

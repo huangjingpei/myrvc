@@ -28,6 +28,7 @@ from compute_agent.auth import AgentAuthConfig, HmacVerifier
 from compute_agent.cache_cleaner import CacheCleaner, validate_managed_exp_name, validate_managed_media_key
 from compute_agent.job_runner import TrainingJobRunner, query_gpu_info
 from compute_agent.media_runner import MediaJobRunner, check_media_models_status, validate_safe_source_url
+from compute_agent.process_guard import install_console_ctrl_cleanup
 from compute_agent.webui_manager import WebUiProcessManager
 
 
@@ -89,6 +90,7 @@ def create_app(
         webui_mgr.shutdown()
 
     atexit.register(_cleanup_all_children)
+    install_console_ctrl_cleanup(_cleanup_all_children)
 
     @app.on_event("shutdown")
     def _on_shutdown() -> None:

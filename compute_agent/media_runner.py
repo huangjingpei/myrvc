@@ -33,6 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from compute_agent.cache_cleaner import validate_managed_media_key
 from compute_agent.job_runner import _tail_text, sha256_file
+from compute_agent.process_guard import assign_child_to_kill_on_close
 from compute_agent.song_separator import BUILTIN_MODEL_SPECS
 from compute_agent.vgfeat_extractor import check_vgfeat_models
 from compute_agent.webui_manager import terminate_process_tree
@@ -514,6 +515,7 @@ class MediaJobRunner:
                 str(cfg_file),
             ]
             proc = subprocess.Popen(cmd, **kwargs)
+            assign_child_to_kill_on_close(proc)
             proc._vg_log_handle = log_fh  # type: ignore[attr-defined]
             with self._lock:
                 self._active_proc = proc
