@@ -124,6 +124,8 @@ class WebUiProcessManager:
             return
         env = os.environ.copy()
         env.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+        # 受 Compute Agent 托管时严格绑定指定 WebUI 端口，禁止自动 +1 顺延抢占 7898 API 端口
+        env["VG_WEBUI_STRICT_PORT"] = "1"
         cmd = [
             self.python_exe,
             str(webui_script),
@@ -131,6 +133,7 @@ class WebUiProcessManager:
             self.python_exe,
             "--port",
             str(self.webui_port),
+            "--noautoopen",
         ]
         kwargs: Dict[str, Any] = {
             "cwd": str(self.repo_root),

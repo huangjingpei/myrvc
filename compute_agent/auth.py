@@ -125,7 +125,21 @@ class HmacVerifier:
         if stream_body:
             body_digest = "STREAM"
         else:
-            raw_body = await request.body()
+            max_json_bytes = max(4096, int(os.environ.get("VG_AGENT_MAX_JSON_BYTES", "1048576")))
+            cl = request.headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > max_json_bytes:
+                raise HTTPException(status_code=413, detail="JSON request body exceeds limit")
+            chunks = []
+            total_len = 0
+            async for chunk in request.stream():
+                if chunk:
+                    total_len += len(chunk)
+                    if total_len > max_json_bytes:
+                        raise HTTPException(status_code=413, detail="JSON request body exceeds limit")
+                    chunks.append(chunk)
+            raw_body = b"".join(chunks)
+            # 缓存到 Starlette 内部 _body，确保后续 FastAPI Pydantic 模型解析可复用且不重复读流
+            request._body = raw_body
             body_digest = hashlib.sha256(raw_body).hexdigest()
 
         expected = compute_signature(

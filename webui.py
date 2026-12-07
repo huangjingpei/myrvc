@@ -112,9 +112,18 @@ def is_gradio_port_in_use_error(error, port):
 
 
 def launch_webui_with_port_fallback(app, config):
-    """Launch Gradio, increasing the requested port until startup succeeds."""
+    """Launch Gradio, increasing the requested port until startup succeeds (unless strict mode)."""
     next_port = config.listen_port
+    strict_port = os.environ.get("VG_WEBUI_STRICT_PORT", "0").strip() == "1"
     queued_app = app.queue(concurrency_count=511, max_size=1022)
+    if strict_port:
+        queued_app.launch(
+            server_name="0.0.0.0",
+            inbrowser=not config.noautoopen,
+            server_port=next_port,
+            quiet=True,
+        )
+        return next_port
     while True:
         config.listen_port = find_available_port(next_port)
         if config.listen_port != next_port:

@@ -50,15 +50,28 @@ def _safe_within(base: Path, target: Path) -> bool:
 
 
 def _remove_path(path: Path, allowed_parent: Path, deleted: List[str]) -> int:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return 0
     if not _safe_within(allowed_parent, path):
         raise ValueError(f"Refusing to delete path outside {allowed_parent}: {path}")
     size = _path_size_bytes(path)
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=False)
-    else:
-        path.unlink(missing_ok=True)
+    # Windows 下子进程刚退出时可能存在毫秒级文件句柄延迟释放，做 3 次短重试避免误报 WinError 32
+    delays = (0.3, 0.6, 1.0)
+    last_err: Optional[OSError] = None
+    for attempt in range(len(delays) + 1):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=False)
+            else:
+                path.unlink(missing_ok=True)
+            last_err = None
+            break
+        except OSError as exc:
+            last_err = exc
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+    if last_err is not None:
+        raise last_err
     deleted.append(str(path))
     return size
 

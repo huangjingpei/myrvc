@@ -1,3 +1,4 @@
+import atexit
 import multiprocessing
 import os
 import sys
@@ -33,6 +34,7 @@ from tools.multispeaker import ManifestError, load_manifest
 i18n = I18nAuto()
 
 f = open("%s/preprocess.log" % exp_dir, "a", encoding="utf8")
+atexit.register(lambda: f.close() if not f.closed else None)
 
 
 def println(strr):
@@ -99,20 +101,26 @@ class PreProcess:
             audio = signal.lfilter(self.bh, self.ah, audio)
 
             idx1 = 0
-            for audio in self.slicer.slice(audio):
+            min_tail_samples = int(self.sr * 0.5)
+            for seg in self.slicer.slice(audio):
+                if len(seg) < min_tail_samples:
+                    continue
                 i = 0
+                tmp_audio = None
                 while 1:
                     start = int(self.sr * (self.per - self.overlap) * i)
                     i += 1
-                    if len(audio[start:]) > self.tail * self.sr:
-                        tmp_audio = audio[start : start + int(self.per * self.sr)]
+                    if len(seg[start:]) > self.tail * self.sr:
+                        tmp_audio = seg[start : start + int(self.per * self.sr)]
                         self.norm_write(tmp_audio, output_key, idx1)
                         idx1 += 1
                     else:
-                        tmp_audio = audio[start:]
-                        idx1 += 1
+                        tmp_audio = seg[start:]
                         break
-            self.norm_write(tmp_audio, output_key, idx1)
+                # 保留每个乐句的短句本体与句尾长音/气声，避免静默丢弃 60%+ 有效人声导致过拟合机械音
+                if tmp_audio is not None and len(tmp_audio) >= min_tail_samples:
+                    self.norm_write(tmp_audio, output_key, idx1)
+                    idx1 += 1
             if should_report(progress_index, total):
                 println(
                     i18n("[数据切分] 进度：%s/%s | %s")

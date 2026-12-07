@@ -32,10 +32,14 @@ def savee(ckpt, sr, if_f0, name, epoch, version, hps):
     try:
         opt = OrderedDict()
         opt["weight"] = {}
+        keep_fp32 = os.environ.get("RVC_SAVE_FP32_WEIGHTS", "0").strip() == "1"
         for key in ckpt.keys():
             if "enc_q" in key:
                 continue
-            opt["weight"][key] = ckpt[key].half()
+            tensor = ckpt[key].detach()
+            if tensor.is_floating_point():
+                tensor = tensor.float() if keep_fp32 else tensor.half()
+            opt["weight"][key] = tensor.cpu()
         opt["config"] = [
             hps.data.filter_length // 2 + 1,
             32,
@@ -94,10 +98,14 @@ def extract_small_model(path, name, sr, if_f0, info, version):
             ckpt = ckpt["model"]
         opt = OrderedDict()
         opt["weight"] = {}
+        keep_fp32 = os.environ.get("RVC_SAVE_FP32_WEIGHTS", "0").strip() == "1"
         for key in ckpt.keys():
             if "enc_q" in key:
                 continue
-            opt["weight"][key] = ckpt[key].half()
+            tensor = ckpt[key].detach()
+            if tensor.is_floating_point():
+                tensor = tensor.float() if keep_fp32 else tensor.half()
+            opt["weight"][key] = tensor.cpu()
         if sr == "40k":
             opt["config"] = [
                 1025,

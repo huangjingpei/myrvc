@@ -158,8 +158,13 @@ def main():
         children.append(subproc)
         subproc.start()
 
+    failed_codes = []
     for i in range(n_gpus):
         children[i].join()
+        if children[i].exitcode not in (0, None):
+            failed_codes.append(children[i].exitcode)
+    if failed_codes:
+        raise SystemExit(failed_codes[0])
 
 
 def run(rank, n_gpus, hps, logger, use_ddp):
@@ -297,37 +302,68 @@ def run(rank, n_gpus, hps, logger, use_ddp):
     scaler = GradScaler(enabled=training_is_half)
 
     cache = []
-    for epoch in range(epoch_str, hps.train.epochs + 1):
+    try:
+        for epoch in range(epoch_str, hps.train.epochs + 1):
+            if rank == 0:
+                finished = train_and_evaluate(
+                    rank,
+                    epoch,
+                    hps,
+                    [net_g, net_d],
+                    [optim_g, optim_d],
+                    [scheduler_g, scheduler_d],
+                    scaler,
+                    [train_loader, None],
+                    logger,
+                    [writer, writer_eval],
+                    cache,
+                )
+            else:
+                finished = train_and_evaluate(
+                    rank,
+                    epoch,
+                    hps,
+                    [net_g, net_d],
+                    [optim_g, optim_d],
+                    [scheduler_g, scheduler_d],
+                    scaler,
+                    [train_loader, None],
+                    None,
+                    None,
+                    cache,
+                )
+            scheduler_g.step()
+            scheduler_d.step()
+            if finished or epoch >= hps.total_epoch:
+                break
+    finally:
+        # 优雅释放 DataLoader persistent_workers、TensorBoard 句柄、DDP 通信组与显存，避免 os._exit 遗留僵尸进程与文件锁
+        cache.clear()
+        del train_loader
         if rank == 0:
-            train_and_evaluate(
-                rank,
-                epoch,
-                hps,
-                [net_g, net_d],
-                [optim_g, optim_d],
-                [scheduler_g, scheduler_d],
-                scaler,
-                [train_loader, None],
-                logger,
-                [writer, writer_eval],
-                cache,
-            )
-        else:
-            train_and_evaluate(
-                rank,
-                epoch,
-                hps,
-                [net_g, net_d],
-                [optim_g, optim_d],
-                [scheduler_g, scheduler_d],
-                scaler,
-                [train_loader, None],
-                None,
-                None,
-                cache,
-            )
-        scheduler_g.step()
-        scheduler_d.step()
+            for w in (writer, writer_eval):
+                try:
+                    w.flush()
+                    w.close()
+                except Exception:
+                    pass
+            if logger is not None:
+                for h in list(logger.handlers):
+                    try:
+                        h.flush()
+                    except Exception:
+                        pass
+        if use_ddp and dist.is_available() and dist.is_initialized():
+            try:
+                dist.destroy_process_group()
+            except Exception:
+                pass
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def train_and_evaluate(
@@ -650,23 +686,24 @@ def train_and_evaluate(
 
     if rank == 0:
         logger.info(i18n("====> 轮次：{} {}").format(epoch, epoch_recorder.record()))
-    if epoch >= hps.total_epoch and rank == 0:
-        logger.info(i18n("训练已完成，正在保存最终模型"))
+    if epoch >= hps.total_epoch:
+        if rank == 0:
+            logger.info(i18n("训练已完成，正在保存最终模型"))
 
-        if hasattr(net_g, "module"):
-            ckpt = net_g.module.state_dict()
-        else:
-            ckpt = net_g.state_dict()
-        logger.info(
-            i18n("正在保存最终检查点：%s")
-            % (
-                savee(
-                    ckpt, hps.sample_rate, hps.if_f0, hps.name, epoch, hps.version, hps
+            if hasattr(net_g, "module"):
+                ckpt = net_g.module.state_dict()
+            else:
+                ckpt = net_g.state_dict()
+            logger.info(
+                i18n("正在保存最终检查点：%s")
+                % (
+                    savee(
+                        ckpt, hps.sample_rate, hps.if_f0, hps.name, epoch, hps.version, hps
+                    )
                 )
             )
-        )
-        sleep(1)
-        os._exit(0)
+        return True
+    return False
 
 
 if __name__ == "__main__":

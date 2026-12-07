@@ -122,11 +122,16 @@ class Pipeline(object):
                 threshold=0.006,
             ).squeeze().detach().cpu().numpy()
 
-        try:
-            uv = f0 == 0
-            f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
-        except Exception:
-            traceback.print_exc()
+        f0 = np.asarray(f0, dtype=np.float64)
+        f0 = np.where(np.isfinite(f0) & (f0 > 0), f0, 0.0)
+        # 默认保留无声帧 f0==0.0，与训练及官方 RVC v2 对齐，使 SineGen 无声气声分支与 protect 清辅音保护生效
+        if os.environ.get("RVC_INTERPOLATE_UNVOICED", "0").strip() == "1":
+            try:
+                uv = f0 == 0
+                if np.any(~uv):
+                    f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
+            except Exception:
+                traceback.print_exc()
         f0 *= pow(2, f0_up_key / 12)
         f0bak = f0.copy()
         f0_mel = 1127 * np.log(1 + f0 / 700)

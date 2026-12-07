@@ -1,5 +1,6 @@
 import os
 import sys
+import atexit
 import traceback
 
 # 以脚本方式启动时 sys.path[0] 是脚本目录，项目根目录不在 sys.path 中；
@@ -53,6 +54,7 @@ else:
 from infer.audio import load_audio
 
 f = open("%s/extract_f0_feature.log" % exp_dir, "a", encoding="utf8")
+atexit.register(lambda: f.close() if not f.closed else None)
 
 
 def printt(strr):
@@ -103,13 +105,16 @@ class FeatureInput(object):
                     "assets/rmvpe/rmvpe.pt", is_half=is_half, device=device
                 )
             f0 = self.model_rmvpe.infer_from_audio(x, thred=0.03)
-        f0 = np.asarray(f0)
-        try:
+        f0 = np.asarray(f0, dtype=np.float64)
+        f0 = np.where(np.isfinite(f0) & (f0 > 0), f0, 0.0)
+        if not np.any(f0 > 0):
+            return None
+        # 默认遵循官方 RVC v2 与歌灵端侧标准：保留无声帧 f0==0.0，
+        # 让 NSF-HiFiGAN 在清辅音/换气/静音段关闭正弦蜂鸣器，避免电音/机械感。
+        # 如需兼容旧版插值行为，可显式设置环境变量 RVC_INTERPOLATE_UNVOICED=1。
+        if os.environ.get("RVC_INTERPOLATE_UNVOICED", "0").strip() == "1":
             uv = f0 == 0
             f0[uv] = np.interp(np.where(uv)[0], np.where(~uv)[0], f0[~uv])
-        except Exception:
-            traceback.print_exc()
-            return None
         return f0
 
     def coarse_f0(self, f0):

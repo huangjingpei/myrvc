@@ -1,5 +1,6 @@
 import os
 import sys
+import atexit
 import traceback
 
 # 以脚本方式启动时 sys.path[0] 是脚本目录，项目根目录不在 sys.path 中；
@@ -51,6 +52,7 @@ else:
 
 
 f = open("%s/extract_f0_feature.log" % exp_dir, "a", encoding="utf8")
+atexit.register(lambda: f.close() if not f.closed else None)
 
 
 def printt(strr):

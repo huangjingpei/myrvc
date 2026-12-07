@@ -6,12 +6,19 @@ WebUI lifecycle switch, and disk cache cleanup APIs.
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+ALLOWED_AUDIO_EXTS = {
+    ".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".mp4", ".webm",
+}
+MAX_JOB_SPEC_HEADER_LEN = 65536
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -72,9 +79,15 @@ def create_app(
         if os.environ.get("VG_AGENT_SKIP_WEBUI_AUTOSTART") != "1":
             webui_mgr.ensure_synced()
 
+    def _cleanup_all_children() -> None:
+        runner.shutdown()
+        webui_mgr.shutdown()
+
+    atexit.register(_cleanup_all_children)
+
     @app.on_event("shutdown")
     def _on_shutdown() -> None:
-        webui_mgr.shutdown()
+        _cleanup_all_children()
 
     @app.get("/api/v1/health", dependencies=[Depends(auth_json)])
     def health() -> Dict[str, Any]:
@@ -103,10 +116,14 @@ def create_app(
         raw_spec_b64 = (request.headers.get("X-VG-Job-Spec") or "").strip()
         if not raw_spec_b64:
             raise HTTPException(status_code=400, detail="Missing X-VG-Job-Spec header")
+        if len(raw_spec_b64) > MAX_JOB_SPEC_HEADER_LEN:
+            raise HTTPException(status_code=400, detail="X-VG-Job-Spec header too large")
         try:
             spec = json.loads(base64.b64decode(raw_spec_b64).decode("utf-8"))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid X-VG-Job-Spec header: {exc}")
+        if not isinstance(spec, dict):
+            raise HTTPException(status_code=400, detail="X-VG-Job-Spec must decode to a JSON object")
 
         try:
             exp_name = validate_managed_exp_name(spec.get("exp_name", ""))
@@ -119,11 +136,33 @@ def create_app(
         raw_fname = spec.get("filename") or request.headers.get("X-VG-Filename") or "sample.wav"
         orig_name = str(raw_fname).replace("\\", "/").rsplit("/", 1)[-1]
         ext = os.path.splitext(orig_name)[1].lower() or ".wav"
+        if ext not in ALLOWED_AUDIO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Unsupported audio file extension: {ext}")
+
+        # 磁盘最低可用空间预检，避免训练/导出写满磁盘拖垮算力机（默认 5 GB）
+        min_free_gb = max(0.0, float(os.environ.get("VG_AGENT_MIN_FREE_GB", "5")))
+        if min_free_gb > 0:
+            free_bytes = shutil.disk_usage(str(root)).free
+            if free_bytes < int(min_free_gb * 1024 * 1024 * 1024):
+                raise HTTPException(
+                    status_code=507,
+                    detail=f"Insufficient disk space: free={free_bytes // (1024 * 1024)} MB < required={int(min_free_gb * 1024)} MB",
+                )
+
         upload_dir = root / "logs" / exp_name / "uploaded_audio"
         upload_dir.mkdir(parents=True, exist_ok=True)
         dest_path = upload_dir / f"source{ext}"
         max_upload_mb = max(10, int(os.environ.get("VG_AGENT_MAX_UPLOAD_MB", "500")))
         max_upload_bytes = max_upload_mb * 1024 * 1024
+
+        def _cleanup_upload() -> None:
+            try:
+                dest_path.unlink(missing_ok=True)
+                if upload_dir.is_dir() and not any(upload_dir.iterdir()):
+                    upload_dir.rmdir()
+            except OSError:
+                pass
+
         written = 0
         try:
             with dest_path.open("wb") as out:
@@ -136,11 +175,11 @@ def create_app(
                                 detail=f"Sample audio exceeds limit ({max_upload_mb} MB)",
                             )
                         out.write(chunk)
-        except HTTPException:
-            dest_path.unlink(missing_ok=True)
+        except BaseException:
+            _cleanup_upload()
             raise
         if written == 0:
-            dest_path.unlink(missing_ok=True)
+            _cleanup_upload()
             raise HTTPException(status_code=400, detail="Empty sample audio body")
 
         try:
@@ -154,9 +193,13 @@ def create_app(
             )
             return job
         except RuntimeError as exc:
+            _cleanup_upload()
             if str(exc).startswith("BUSY:"):
                 raise HTTPException(status_code=409, detail=str(exc))
             raise HTTPException(status_code=500, detail=str(exc))
+        except Exception as exc:
+            _cleanup_upload()
+            raise HTTPException(status_code=400, detail=f"Invalid job submission: {exc}")
 
     @app.get("/api/v1/jobs/{remote_job_id}", dependencies=[Depends(auth_json)])
     def get_job_status(remote_job_id: str) -> Dict[str, Any]:
