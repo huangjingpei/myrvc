@@ -39,6 +39,7 @@ from compute_agent.webui_manager import terminate_process_tree
 
 MAX_CACHED_MEDIA_JOBS = 100
 STAGE_LINE_RE = re.compile(r"^\[MEDIA_STAGE\]\s+([A-Z_]+)\s*\|\s*(\d+)\s*\|\s*(.*)$")
+_URL_WITH_QUERY_RE = re.compile(r"https?://[^\s'\"<>)\]]+\?[^\s'\"<>)\]]+")
 ALLOWED_MEDIA_ARTIFACTS = {
     "accomp.mp3",
     "accomp.wav",
@@ -60,6 +61,13 @@ def redact_url(raw_url: str) -> str:
         return urlunsplit((sp.scheme, f"{host}{port_part}", sp.path, "<redacted>" if sp.query else "", ""))
     except Exception:
         return "<redacted-url>"
+
+
+def redact_urls_in_text(text: str) -> str:
+    """对任意文本/异常信息中的所有带 query 签名 URL 执行正则脱敏（覆盖 3xx 重定向新 URL）。"""
+    if not text:
+        return ""
+    return _URL_WITH_QUERY_RE.sub(lambda m: redact_url(m.group(0)), text)
 
 
 def validate_safe_source_url(raw_url: str) -> str:
@@ -159,9 +167,10 @@ def download_source_url_streaming(
         raise RuntimeError(f"SOURCE_DOWNLOAD_FAILED: HTTP {exc.code} ({redact_url(raw_url)})") from exc
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)
-        if str(exc).startswith("SOURCE_DOWNLOAD_FAILED:"):
-            raise
-        raise RuntimeError(f"SOURCE_DOWNLOAD_FAILED: {type(exc).__name__}: {exc}") from exc
+        safe_err = redact_urls_in_text(str(exc))
+        if safe_err.startswith("SOURCE_DOWNLOAD_FAILED:"):
+            raise RuntimeError(safe_err) from exc
+        raise RuntimeError(f"SOURCE_DOWNLOAD_FAILED: {type(exc).__name__}: {safe_err}") from exc
 
 
 def check_media_models_status(repo_root: Path) -> Dict[str, Any]:
@@ -617,12 +626,13 @@ class MediaJobRunner:
                 finished_at=int(time.time()),
             )
         except Exception as exc:
-            # 脱敏：确保任何异常消息里都不可能包含预签名 query
+            # 脱敏：剥离原始预签名及任意重定向 URL 的 query 签名，杜绝泄露到日志/JSON
             msg = str(exc)
             if source_url and source_url in msg:
                 msg = msg.replace(source_url, redact_url(source_url))
+            msg = redact_urls_in_text(msg)
             cur = self.get_job(job_id) or {}
-            prev_tail = str(cur.get("log_tail") or "").strip()
+            prev_tail = redact_urls_in_text(str(cur.get("log_tail") or "").strip())
             combined = f"{prev_tail}\n[ERROR][{stage}] {msg}" if prev_tail else f"[ERROR][{stage}] {msg}"
             self._update_job(
                 job_id,
@@ -635,7 +645,11 @@ class MediaJobRunner:
             )
         finally:
             leftover: Optional[subprocess.Popen] = None
+            final_status: Optional[str] = None
             with self._lock:
+                cur_j = self._jobs.get(job_id)
+                if cur_j is not None:
+                    final_status = str(cur_j.get("status") or "")
                 if self._active_job_id == job_id:
                     leftover = self._active_proc
                     self._active_job_id = None
@@ -648,4 +662,13 @@ class MediaJobRunner:
                 try:
                     log_fh.close()
                 except Exception:
+                    pass
+            # 失败或取消时立即回收体积庞大的原曲与 work/ 中间 WAV（仅保留 pipeline.log 供排障）
+            if final_status in ("FAILED", "CANCELLED"):
+                try:
+                    if work_dir.is_dir():
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                    for src_cand in job_dir.glob("source.*"):
+                        src_cand.unlink(missing_ok=True)
+                except OSError:
                     pass
