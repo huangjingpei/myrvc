@@ -25,8 +25,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from compute_agent.auth import AgentAuthConfig, HmacVerifier
-from compute_agent.cache_cleaner import CacheCleaner, validate_managed_exp_name
+from compute_agent.cache_cleaner import CacheCleaner, validate_managed_exp_name, validate_managed_media_key
 from compute_agent.job_runner import TrainingJobRunner, query_gpu_info
+from compute_agent.media_runner import MediaJobRunner, check_media_models_status, validate_safe_source_url
 from compute_agent.webui_manager import WebUiProcessManager
 
 
@@ -35,8 +36,9 @@ class WebUiToggleReq(BaseModel):
 
 
 class CacheCleanupReq(BaseModel):
-    mode: str = "job"  # "job" | "all_idle"
+    mode: str = "job"  # "job" | "media_job" | "all_idle"
     exp_name: Optional[str] = None
+    job_key: Optional[str] = None
     keep_exp_names: Optional[List[str]] = None
     remove_weights: bool = True
     remove_exports: bool = True
@@ -61,11 +63,13 @@ def create_app(
         default_enabled=default_enable_webui,
     )
     runner = TrainingJobRunner(repo_root=root, python_exe=py_exe)
+    media_runner = MediaJobRunner(repo_root=root, python_exe=py_exe, training_busy_fn=runner.is_busy)
     cleaner = CacheCleaner(repo_root=root)
 
-    app = FastAPI(title="VocalGenie myrvc Compute Agent", version="1.0.0")
+    app = FastAPI(title="VocalGenie myrvc Compute Agent", version="1.1.0")
     app.state.webui_manager = webui_mgr
     app.state.job_runner = runner
+    app.state.media_runner = media_runner
     app.state.cache_cleaner = cleaner
 
     async def auth_json(request: Request) -> None:
@@ -80,6 +84,7 @@ def create_app(
             webui_mgr.ensure_synced()
 
     def _cleanup_all_children() -> None:
+        media_runner.shutdown()
         runner.shutdown()
         webui_mgr.shutdown()
 
@@ -92,11 +97,21 @@ def create_app(
     @app.get("/api/v1/health", dependencies=[Depends(auth_json)])
     def health() -> Dict[str, Any]:
         active_exps = runner.active_exp_names()
-        disk = cleaner.get_disk_and_cache_stats(active_exp_names=active_exps)
+        active_media = media_runner.active_job_keys()
+        disk = cleaner.get_disk_and_cache_stats(
+            active_exp_names=active_exps,
+            active_media_keys=active_media,
+        )
+        m_models = check_media_models_status(root)
         return {
             "status": "BUSY" if runner.is_busy() else "ONLINE",
             "active_job_id": runner.active_job_id(),
             "active_exp_names": sorted(active_exps),
+            "media_status": "BUSY" if media_runner.is_busy() else "IDLE",
+            "active_media_job_id": media_runner.active_job_id(),
+            "active_media_keys": sorted(active_media),
+            "media_models": m_models,
+            "media_models_ready": m_models["ready"],
             "enable_webui": webui_mgr.enabled,
             "webui_running": webui_mgr.is_running(),
             "webui_port": webui_mgr.webui_port,
@@ -223,13 +238,150 @@ def create_app(
         media_type = "application/json" if filename.endswith(".json") else "application/octet-stream"
         return FileResponse(path=str(path), filename=filename, media_type=media_type)
 
+    @app.post("/api/v1/media/jobs", dependencies=[Depends(auth_stream)])
+    async def start_media_job(request: Request) -> Dict[str, Any]:
+        raw_spec_b64 = (request.headers.get("X-VG-Job-Spec") or "").strip()
+        if not raw_spec_b64:
+            raise HTTPException(status_code=400, detail="Missing X-VG-Job-Spec header")
+        if len(raw_spec_b64) > MAX_JOB_SPEC_HEADER_LEN:
+            raise HTTPException(status_code=400, detail="X-VG-Job-Spec header too large")
+        try:
+            spec = json.loads(base64.b64decode(raw_spec_b64).decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid X-VG-Job-Spec header: {exc}")
+        if not isinstance(spec, dict):
+            raise HTTPException(status_code=400, detail="X-VG-Job-Spec must decode to a JSON object")
+
+        try:
+            job_key = validate_managed_media_key(spec.get("job_key", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        allow_overlap = bool(spec.get("allow_overlap", True))
+        if media_runner.is_busy():
+            raise HTTPException(status_code=409, detail=f"Media lane is BUSY (active={media_runner.active_job_id()})")
+        if not allow_overlap and runner.is_busy():
+            raise HTTPException(status_code=409, detail="Training lane is BUSY and allow_overlap=false")
+
+        raw_fname = spec.get("filename") or request.headers.get("X-VG-Filename") or "source.mp3"
+        orig_name = str(raw_fname).replace("\\", "/").rsplit("/", 1)[-1]
+        ext = os.path.splitext(orig_name)[1].lower() or ".mp3"
+        if ext not in ALLOWED_AUDIO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Unsupported audio file extension: {ext}")
+
+        source_url = str(spec.get("source_url") or "").strip() or None
+        if source_url:
+            try:
+                validate_safe_source_url(source_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+        min_free_gb = max(0.0, float(os.environ.get("VG_AGENT_MIN_FREE_GB", "5")))
+        if min_free_gb > 0:
+            free_bytes = shutil.disk_usage(str(root)).free
+            if free_bytes < int(min_free_gb * 1024 * 1024 * 1024):
+                raise HTTPException(
+                    status_code=507,
+                    detail=f"Insufficient disk space: free={free_bytes // (1024 * 1024)} MB < required={int(min_free_gb * 1024)} MB",
+                )
+
+        local_src: Optional[Path] = None
+        job_dir = root / "media_jobs" / job_key
+
+        def _cleanup_media_upload() -> None:
+            try:
+                if local_src is not None:
+                    local_src.unlink(missing_ok=True)
+                if job_dir.is_dir() and not any(job_dir.iterdir()):
+                    job_dir.rmdir()
+            except OSError:
+                pass
+
+        if not source_url:
+            job_dir.mkdir(parents=True, exist_ok=True)
+            local_src = job_dir / f"source{ext}"
+            max_song_mb = max(10, int(os.environ.get("VG_AGENT_MAX_SONG_MB", "150")))
+            max_song_bytes = max_song_mb * 1024 * 1024
+            written = 0
+            try:
+                with local_src.open("wb") as out:
+                    async for chunk in request.stream():
+                        if chunk:
+                            written += len(chunk)
+                            if written > max_song_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=f"Source audio exceeds limit ({max_song_mb} MB)",
+                                )
+                            out.write(chunk)
+            except BaseException:
+                _cleanup_media_upload()
+                raise
+            if written == 0:
+                _cleanup_media_upload()
+                raise HTTPException(status_code=400, detail="Empty source audio body and no source_url provided")
+
+        try:
+            return media_runner.submit_job(
+                job_key=job_key,
+                master_song_id=int(spec.get("master_song_id", 0)),
+                separation_config=spec.get("separation_config") or {},
+                local_source_path=local_src,
+                source_url=source_url,
+                source_ext=ext,
+                allow_overlap=allow_overlap,
+            )
+        except RuntimeError as exc:
+            _cleanup_media_upload()
+            if str(exc).startswith("BUSY:"):
+                raise HTTPException(status_code=409, detail=str(exc))
+            raise HTTPException(status_code=500, detail=str(exc))
+        except Exception as exc:
+            _cleanup_media_upload()
+            raise HTTPException(status_code=400, detail=f"Invalid media job submission: {exc}")
+
+    @app.get("/api/v1/media/jobs/{remote_job_id}", dependencies=[Depends(auth_json)])
+    def get_media_job_status(remote_job_id: str) -> Dict[str, Any]:
+        job = media_runner.get_job(remote_job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Media job not found: {remote_job_id}")
+        return job
+
+    @app.post("/api/v1/media/jobs/{remote_job_id}/cancel", dependencies=[Depends(auth_json)])
+    def cancel_media_job(remote_job_id: str) -> Dict[str, Any]:
+        try:
+            return media_runner.cancel_job(remote_job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Media job not found: {remote_job_id}")
+
+    @app.get("/api/v1/media/jobs/{remote_job_id}/artifacts/{filename}", dependencies=[Depends(auth_stream)])
+    def download_media_artifact(remote_job_id: str, filename: str) -> FileResponse:
+        path = media_runner.get_artifact_path(remote_job_id, filename)
+        if not path:
+            raise HTTPException(status_code=404, detail=f"Media artifact not available: {filename}")
+        if filename.endswith(".json"):
+            media_type = "application/json"
+        elif filename.endswith(".mp3"):
+            media_type = "audio/mpeg"
+        elif filename.endswith(".wav"):
+            media_type = "audio/wav"
+        else:
+            media_type = "application/octet-stream"
+        return FileResponse(path=str(path), filename=filename, media_type=media_type)
+
     @app.get("/api/v1/cache/stats", dependencies=[Depends(auth_json)])
     def cache_stats() -> Dict[str, Any]:
-        return cleaner.get_disk_and_cache_stats(active_exp_names=runner.active_exp_names())
+        return cleaner.get_disk_and_cache_stats(
+            active_exp_names=runner.active_exp_names(),
+            active_media_keys=media_runner.active_job_keys(),
+        )
 
     @app.post("/api/v1/cache/cleanup", dependencies=[Depends(auth_json)])
     def cache_cleanup(req: CacheCleanupReq) -> Dict[str, Any]:
         active = runner.active_exp_names()
+        active_media = media_runner.active_job_keys()
         mode = (req.mode or "job").strip().lower()
         try:
             if mode == "job":
@@ -243,9 +395,18 @@ def create_app(
                     clean_temp=req.clean_temp,
                     temp_max_age_sec=req.temp_max_age_sec,
                 )
+            if mode == "media_job":
+                target_key = req.job_key or req.exp_name
+                if not target_key:
+                    raise HTTPException(status_code=400, detail="job_key is required for mode=media_job")
+                return cleaner.cleanup_media_job(
+                    job_key=target_key,
+                    active_media_keys=active_media,
+                )
             if mode == "all_idle":
                 return cleaner.cleanup_all_idle(
                     active_exp_names=active,
+                    active_media_keys=active_media,
                     keep_exp_names=req.keep_exp_names,
                     remove_weights=req.remove_weights,
                     remove_exports=req.remove_exports,

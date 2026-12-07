@@ -94,6 +94,22 @@ def main() -> int:
     except Exception as exc:
         print(f"[WARN] 启动预检 onnx/onnxruntime 跳过：{exc}", file=sys.stderr)
 
+    try:
+        from compute_agent.media_runner import check_media_models_status
+
+        ms = check_media_models_status(REPO_ROOT)
+        if not ms["ready"]:
+            missing = ms["missing_separation"] + ms["missing_vgfeat"]
+            print(
+                f"[WARN] 歌曲分离/.vgfeat 模型尚未放齐（不影响音色训练）：{', '.join(missing[:6])}\n"
+                "       请将 4 个 MDX ONNX 放入 assets/separation/，将 content_encoder.onnx + pitch_estimator.onnx 放入 assets/vgfeat/",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[ComputeAgent] Media lane models ready (vgfeat_backend={ms['vgfeat_backend']})")
+    except Exception as exc:
+        print(f"[WARN] 启动预检切歌模型跳过：{exc}", file=sys.stderr)
+
     print(
         f"[ComputeAgent] Starting on http://{args.host}:{args.port} | "
         f"key_id={args.api_key_id} | enable_webui={app.state.webui_manager.enabled} (port {args.webui_port})"

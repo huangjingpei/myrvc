@@ -21,12 +21,16 @@ assets/pretrained/
 assets/pretrained_v2/
 assets/hubert_base/
 assets/rmvpe/
+assets/separation/
+assets/vgfeat/
 assets/pymss_weights/*.ckpt
 logs/
 opt/
 TEMP/
 exports/
+media_jobs/
 compute_agent_jobs/
+compute_agent_media_jobs/
 agent_state.json
 .model-downloads/
 
