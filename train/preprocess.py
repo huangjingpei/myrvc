@@ -60,6 +60,9 @@ class PreProcess:
         self.tail = self.per + self.overlap
         self.max = 0.9
         self.alpha = 0.75
+        # 唱歌干声底噪下限保护：避免把句尾纯静音/微弱房间底噪（<-34 dBFS 峰值或 <-46 dBFS RMS）经峰值归一化放大 +35dB 污染训练集
+        self.min_peak = 0.02
+        self.min_rms = 0.005
         self.exp_dir = exp_dir
         self.gt_wavs_dir = "%s/0_gt_wavs" % exp_dir
         self.wavs16k_dir = "%s/1_16k_wavs" % exp_dir
@@ -68,11 +71,20 @@ class PreProcess:
         os.makedirs(self.wavs16k_dir, exist_ok=True)
 
     def norm_write(self, tmp_audio, output_key, idx1):
-        tmp_max = np.abs(tmp_audio).max()
+        if tmp_audio is None or len(tmp_audio) == 0:
+            return False
+        tmp_max = float(np.abs(tmp_audio).max())
+        tmp_rms = float(np.sqrt(np.mean(np.square(tmp_audio, dtype=np.float64))))
         if not np.isfinite(tmp_max) or tmp_max <= 0 or tmp_max > 2.5:
             println(
                 i18n("[数据切分][跳过] 无效或异常音频片段：%s_%s | 峰值：%s")
                 % (output_key, idx1, tmp_max)
+            )
+            return False
+        if tmp_max < self.min_peak or tmp_rms < self.min_rms:
+            println(
+                "[数据切分][跳过] 纯静音或过弱底噪片段（防止归一化放大底噪）：%s_%s | peak=%.4f | rms=%.5f"
+                % (output_key, idx1, tmp_max, tmp_rms)
             )
             return False
         tmp_audio = (tmp_audio / tmp_max * (self.max * self.alpha)) + (
@@ -101,7 +113,9 @@ class PreProcess:
             audio = signal.lfilter(self.bh, self.ah, audio)
 
             idx1 = 0
-            min_tail_samples = int(self.sr * 0.5)
+            # DistributedBucketSampler 最小桶界约 0.75s 且 slicer 句尾保留 0.5s 静音，
+            # 要求残余尾段 >= 1.0s，既完整保留正常乐句与句尾长音，又杜绝超短纯静音尾段浪费特征提取或放大底噪
+            min_tail_samples = int(self.sr * 1.0)
             for seg in self.slicer.slice(audio):
                 if len(seg) < min_tail_samples:
                     continue
@@ -112,15 +126,15 @@ class PreProcess:
                     i += 1
                     if len(seg[start:]) > self.tail * self.sr:
                         tmp_audio = seg[start : start + int(self.per * self.sr)]
-                        self.norm_write(tmp_audio, output_key, idx1)
-                        idx1 += 1
+                        if self.norm_write(tmp_audio, output_key, idx1):
+                            idx1 += 1
                     else:
                         tmp_audio = seg[start:]
                         break
-                # 保留每个乐句的短句本体与句尾长音/气声，避免静默丢弃 60%+ 有效人声导致过拟合机械音
+                # 保留每个乐句的短句本体与句尾长音/气声，避免静默丢弃有效人声导致过拟合机械音
                 if tmp_audio is not None and len(tmp_audio) >= min_tail_samples:
-                    self.norm_write(tmp_audio, output_key, idx1)
-                    idx1 += 1
+                    if self.norm_write(tmp_audio, output_key, idx1):
+                        idx1 += 1
             if should_report(progress_index, total):
                 println(
                     i18n("[数据切分] 进度：%s/%s | %s")

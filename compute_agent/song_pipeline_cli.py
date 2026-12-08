@@ -146,9 +146,13 @@ def run_pipeline(
     preset = str(cfg_dict.get("mdxPreset", cfg_dict.get("preset", "natural")) or "natural").strip().lower()
     if preset not in ("natural", "dry", "pure_voc_ft"):
         preset = "natural"
-    default_stage_on = preset != "pure_voc_ft"
-    use_karaoke = bool(cfg_dict.get("useKaraoke", cfg_dict.get("use_karaoke", default_stage_on)))
-    use_dereverb = bool(cfg_dict.get("useDereverb", cfg_dict.get("use_dereverb", default_stage_on)))
+    if preset == "pure_voc_ft":
+        # pure_voc_ft 预设语义为单阶段纯净人声，不执行去和声与去混响，防止前端默认 true 覆盖预设意图
+        use_karaoke = False
+        use_dereverb = False
+    else:
+        use_karaoke = bool(cfg_dict.get("useKaraoke", cfg_dict.get("use_karaoke", True)))
+        use_dereverb = bool(cfg_dict.get("useDereverb", cfg_dict.get("use_dereverb", True)))
     overlap = max(0.25, min(0.875, float(cfg_dict.get("mdxOverlap", cfg_dict.get("overlap", 0.5)))))
     denoise_mdx = bool(cfg_dict.get("denoiseMdx", cfg_dict.get("denoise_mdx", False)))
     gate_db = max(-60.0, min(-20.0, float(cfg_dict.get("mdxGateDb", cfg_dict.get("gate_threshold_db", -42.0)))))

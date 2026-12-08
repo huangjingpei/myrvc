@@ -577,7 +577,7 @@ class TrainingJobRunner:
             save_every_epoch = _clamp_int(
                 tc.get("saveEveryEpoch", tc.get("save_every_epoch", 5)), 5, 1, total_epoch
             )
-            batch_size = _clamp_int(tc.get("batchSize", tc.get("batch_size", 20)), 20, 1, 64)
+            batch_size = _clamp_int(tc.get("batchSize", tc.get("batch_size", 8)), 8, 1, 64)
             speaker_id = _clamp_int(tc.get("speakerId", tc.get("speaker_id", 0)), 0, 0, 108)
             gpus = str(tc.get("gpus", "0")).strip()
             gpus_rmvpe = str(tc.get("gpusRmvpe", tc.get("gpus_rmvpe", "0"))).strip()
@@ -598,7 +598,11 @@ class TrainingJobRunner:
             t_onnx = _env_timeout("VG_AGENT_STAGE_TIMEOUT_ONNX", 900)
 
             has_gpu = bool(query_gpu_info())
-            is_half = "True" if has_gpu else "False"
+            # Stage 2（RMVPE F0 与 HuBERT ContentVec 特征提取）强制全精度 FP32：
+            # 1) 5 分钟干声仅多耗时 ~2s，却能与端侧/切歌侧 FP32 .vgfeat 特征分布 100% 同精度对齐；
+            # 2) 同时规避 GTX 16 系/Pascal 等显卡在 FP16 特征提取中出现 NaN 或精度劣化。
+            # （Stage 3 train.py 仍由 configs/config.py get_training_dtype() 按显卡架构自动启用 AMP FP16/FP32）
+            extract_is_half = "False"
             device_str = "cuda" if has_gpu else "cpu"
 
             exp_dir = self.repo_root / "logs" / exp_name
@@ -661,7 +665,7 @@ class TrainingJobRunner:
                                     str(idx),
                                     str(g),
                                     str(exp_dir),
-                                    is_half,
+                                    extract_is_half,
                                 ],
                                 console_log=f0_log_i,
                             )
@@ -688,7 +692,7 @@ class TrainingJobRunner:
                                 str(g),
                                 str(exp_dir),
                                 version,
-                                is_half,
+                                extract_is_half,
                             ],
                             console_log=hub_log_i,
                         )
