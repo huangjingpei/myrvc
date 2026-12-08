@@ -162,7 +162,7 @@ def run_pipeline(
     backing_mix = max(0.0, min(0.5, float(cfg_dict.get("backingMixRatio", 0.0))))
     bitrate_kbps = max(128, min(320, int(cfg_dict.get("accompBitrateKbps", 320))))
     gpu_mem_limit_mb = max(1024, min(32768, int(cfg_dict.get("ortGpuMemLimitMb", 6144))))
-    keep_dry_vocal = bool(cfg_dict.get("keepDryVocalInStorage", False))
+    keep_dry_vocal = bool(cfg_dict.get("keepDryVocalInStorage", True))
     auto_generate_lrc = bool(cfg_dict.get("autoGenerateLrc", cfg_dict.get("auto_generate_lrc", True)))
     lrc_enhanced_format = bool(cfg_dict.get("lrcEnhancedFormat", cfg_dict.get("lrc_enhanced_format", True)))
     skip_auto_lrc = bool(cfg_dict.get("skipAutoLrc", cfg_dict.get("skip_auto_lrc", False)))
