@@ -31,6 +31,30 @@ echo 模型   : %MODEL_NAME%
 echo 镜像   : %HF_ENDPOINT%
 echo 目标   : %SCRIPT_DIR%\assets\asr\%MODEL_NAME%
 echo ====================================================================
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys, platform; print('环境   : Python', sys.version.split()[0], platform.architecture()[0])"
+"%PYTHON_EXE%" %PYTHON_FLAGS% -m pip --version
+echo.
+
+rem 校验 Python 为 64 位且 >= 3.8（ctranslate2 仅提供 64 位 Python >= 3.8 预编译轮子）
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys, struct; ok = (struct.calcsize('P')*8 == 64) and (sys.version_info >= (3, 8)); sys.exit(0 if ok else 1)"
+if errorlevel 1 (
+    echo [错误] 当前 Python 为 32 位或版本低于 3.8，无法安装 ctranslate2 / faster-whisper。
+    pause
+    exit /b 1
+)
+
+rem 自动探测可用 PyPI 镜像源（防止清华源对云主机 IDC IP 返回 HTTP 403 导致 pip 误报 from versions: none）
+set "PIP_MIRROR=%VG_PIP_INDEX_URL%"
+if defined PIP_MIRROR goto :mirror_ready
+set "MIRROR_TMP=%TEMP%\vg_asr_mirror_%RANDOM%.txt"
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys; sys.path.insert(0, '.'); from compute_agent.lrc_generator import select_working_pypi_mirror; print(select_working_pypi_mirror())" > "%MIRROR_TMP%"
+if exist "%MIRROR_TMP%" (
+    set /p PIP_MIRROR=<"%MIRROR_TMP%"
+    del /q "%MIRROR_TMP%" 2>nul
+)
+:mirror_ready
+if "%PIP_MIRROR%"=="" set "PIP_MIRROR=https://mirrors.aliyun.com/pypi/simple"
+echo [镜像] 选用 PyPI 源: %PIP_MIRROR%
 echo.
 
 rem 关键保护：faster-whisper 默认依赖 CPU 版 onnxruntime，直接安装会覆盖破坏 myrvc 现有的 onnxruntime-gpu！
@@ -39,29 +63,29 @@ set "HAS_ORT=0"
 if not errorlevel 1 set "HAS_ORT=1"
 
 echo [1/3] 正在安装 faster-whisper 及轻量简繁转换 zhconv（绝不覆盖现有 onnxruntime-gpu / torch）...
-if "%HAS_ORT%"=="1" (
-    echo [保护] 检测到当前环境已安装 onnxruntime，使用 --no-deps 保护 CUDA Provider 不被 CPU 版覆盖...
-    "%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install "ctranslate2>=4.0,<5" "av>=11" "tokenizers>=0.13,<1" "huggingface_hub>=0.23" tqdm zhconv -i https://pypi.tuna.tsinghua.edu.cn/simple
-    if errorlevel 1 (
-        echo [错误] 安装 faster-whisper 依赖失败，请检查网络连接或 pip 源。
-        pause
-        exit /b 1
-    )
-    "%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install --no-deps faster-whisper -i https://pypi.tuna.tsinghua.edu.cn/simple
-    if errorlevel 1 (
-        echo [错误] 安装 faster-whisper 失败，请检查网络连接或 pip 源。
-        pause
-        exit /b 1
-    )
-) else (
-    "%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install faster-whisper zhconv -i https://pypi.tuna.tsinghua.edu.cn/simple
-    if errorlevel 1 (
-        echo [错误] pip 安装 faster-whisper 失败，请检查网络连接或 pip 源。
-        pause
-        exit /b 1
-    )
-)
+if "%HAS_ORT%"=="1" goto :install_gpu_safe
 
+"%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install --prefer-binary -i "%PIP_MIRROR%" faster-whisper zhconv
+if errorlevel 1 goto :pip_failed
+goto :step_verify
+
+:install_gpu_safe
+echo [保护] 检测到当前环境已安装 onnxruntime，使用 --no-deps 保护 CUDA Provider 不被 CPU 版覆盖...
+"%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install --prefer-binary -i "%PIP_MIRROR%" "ctranslate2>=4.0,<5" "av>=11" "tokenizers>=0.13,<1" "huggingface_hub>=0.23" tqdm zhconv
+if errorlevel 1 goto :pip_failed
+"%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install --no-deps --prefer-binary -i "%PIP_MIRROR%" faster-whisper
+if errorlevel 1 goto :pip_failed
+goto :step_verify
+
+:pip_failed
+echo.
+echo [诊断] pip 安装失败，输出环境兼容标签供排查（请将以下内容截图发给开发者）：
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys, platform; print('Python:', sys.version); print('Arch:', platform.architecture(), platform.machine())"
+"%PYTHON_EXE%" %PYTHON_FLAGS% -m pip debug --verbose 2>nul | findstr /I "Compatible tags cp3"
+pause
+exit /b 1
+
+:step_verify
 echo.
 echo [2/3] 正在校验 ONNXRuntime GPU Provider 与 faster-whisper 可用性...
 "%PYTHON_EXE%" %PYTHON_FLAGS% -c "import faster_whisper, ctranslate2, onnxruntime as ort; provs = ort.get_available_providers(); print('[自检] faster_whisper OK | ctranslate2 CUDA GPUs:', ctranslate2.get_cuda_device_count(), '| ORT providers:', provs)"
@@ -73,7 +97,7 @@ if errorlevel 1 (
 
 echo.
 echo [3/3] 正在通过镜像预下载模型 %MODEL_NAME% 至离线目录 assets\asr\%MODEL_NAME% ...
-"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import os, pathlib; from faster_whisper.utils import download_model; dst=pathlib.Path('assets/asr')/os.environ['MODEL_NAME']; dst.mkdir(parents=True, exist_ok=True); p=download_model(os.environ['MODEL_NAME'], output_dir=str(dst)); print('[完成] 离线 ASR 模型已就绪:', p)"
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import os, pathlib, sys; sys.path.insert(0, '.'); from compute_agent.lrc_generator import download_asr_model_to_dir; p = download_asr_model_to_dir(os.environ['MODEL_NAME'], pathlib.Path('assets/asr') / os.environ['MODEL_NAME']); print('[完成] 离线 ASR 模型已就绪:', p)"
 if errorlevel 1 (
     echo [错误] 模型下载失败，可尝试更换 HF_ENDPOINT 或手动下载 CTranslate2 模型放入 assets\asr\%MODEL_NAME%。
     pause

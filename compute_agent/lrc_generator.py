@@ -24,6 +24,55 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 DEFAULT_ASR_MODEL = "large-v3-turbo"
 SUPPORTED_ASR_MODELS = ("large-v3-turbo", "medium", "small", "base", "tiny", "large-v3")
+DEFAULT_PYPI_MIRRORS = (
+    "https://mirrors.aliyun.com/pypi/simple",
+    "https://mirrors.cloud.tencent.com/pypi/simple",
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://pypi.org/simple",
+)
+# 兼容 faster-whisper 1.0.x（未内置 large-v3-turbo 短名映射）时的 HuggingFace 仓库回退
+_MODEL_HF_REPO_FALLBACK = {
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+
+
+def select_working_pypi_mirror(package: str = "ctranslate2", timeout_sec: int = 8) -> str:
+    """
+    依次探测国内外 PyPI 镜像源对目标包的实际 HTTP 200 可达性（规避部分镜像对云主机 IDC IP 返回 HTTP 403
+    导致 pip 静默报 'from versions: none' 的坑）。诊断日志输出到 stderr，最终 URL 输出给调用方。
+    """
+    import sys
+    import urllib.request
+
+    for mirror in DEFAULT_PYPI_MIRRORS:
+        url = f"{mirror.rstrip('/')}/{package}/"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "pip/24.0"})
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                status = getattr(resp, "status", 200)
+                body = resp.read(65536)
+                if status == 200 and package.encode("ascii") in body:
+                    return mirror
+                print(f"[镜像跳过] {mirror} -> HTTP {status}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[镜像跳过] {mirror} -> {exc}", file=sys.stderr)
+    return DEFAULT_PYPI_MIRRORS[0]
+
+
+def download_asr_model_to_dir(model_name: str, output_dir: Path) -> str:
+    """下载 CTranslate2 ASR 模型至离线目录，自动兼容 faster-whisper 1.0.x 不认识 large-v3-turbo 别名。"""
+    from faster_whisper.utils import download_model  # type: ignore[import-not-found]
+
+    clean_name = (model_name or DEFAULT_ASR_MODEL).strip() or DEFAULT_ASR_MODEL
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return str(download_model(clean_name, output_dir=str(output_dir)))
+    except ValueError:
+        repo_id = _MODEL_HF_REPO_FALLBACK.get(clean_name.lower())
+        if not repo_id:
+            raise
+        return str(download_model(repo_id, output_dir=str(output_dir)))
 
 # Whisper 在静音/纯音乐段最常见的幻觉短语黑名单（全部小写匹配）
 HALLUCINATION_SUBSTRINGS = (
