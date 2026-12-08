@@ -1173,6 +1173,7 @@ def _choose_asr_backend(
     repo_root: Path,
     model_name: str,
     device: str = "auto",
+    backend_pref: str = "auto",
 ) -> Tuple[str, bool, bool]:
     """
     智能选择 ASR 推理后端，返回 (backend, ct2_cuda_ok, torch_cuda_ok)：
@@ -1189,7 +1190,8 @@ def _choose_asr_backend(
         faster_ok = False
     openai_ok = _has_openai_whisper_pkg()
 
-    pref_backend = (os.environ.get("VG_AGENT_ASR_BACKEND") or "auto").strip().lower()
+    explicit_pref = (backend_pref or "auto").strip().lower()
+    pref_backend = explicit_pref if explicit_pref != "auto" else (os.environ.get("VG_AGENT_ASR_BACKEND") or "auto").strip().lower()
     pref_dev = (device or "auto").strip().lower()
 
     torch_cuda = False
@@ -1233,12 +1235,20 @@ def generate_lrc_from_vocal(
     *,
     song_title: str = "",
     song_artist: str = "",
+    custom_prompt: str = "",
     intervals_obj: Optional[Dict[str, Any]] = None,
     duration_sec: Optional[float] = None,
     model_name: str = DEFAULT_ASR_MODEL,
+    backend_pref: str = "auto",
     language: str = "auto",
     beam_size: int = 5,
     enhanced_lrc: bool = True,
+    pause_gap_sec: float = 0.55,
+    max_line_units: float = 20.0,
+    no_speech_threshold: float = 0.6,
+    compression_ratio_threshold: float = 2.2,
+    log_prob_threshold: float = -1.2,
+    normalize_zh: bool = True,
     device: str = "auto",
     progress_cb: Optional[Callable[[str, int], None]] = None,
 ) -> Dict[str, Any]:
@@ -1267,7 +1277,9 @@ def generate_lrc_from_vocal(
             "elapsed_sec": 0.0,
         }
 
-    backend, ct2_cuda, torch_cuda = _choose_asr_backend(repo_root, model_name, device=device)
+    backend, ct2_cuda, torch_cuda = _choose_asr_backend(
+        repo_root, model_name, device=device, backend_pref=backend_pref
+    )
     if backend == "none":
         return {
             "status": "unavailable_fallback",
@@ -1282,7 +1294,14 @@ def generate_lrc_from_vocal(
     norm_lang = (language or "auto").strip().lower()
     whisper_lang = _resolve_compatible_whisper_lang(model_name, norm_lang)
     safe_beam = max(1, min(8, int(beam_size or 5)))
-    prompt = build_singing_prompt(song_title, song_artist, norm_lang)
+    safe_pause = max(0.15, min(3.0, float(pause_gap_sec)))
+    safe_line_units = max(6.0, min(60.0, float(max_line_units)))
+    safe_no_speech = max(0.05, min(0.99, float(no_speech_threshold)))
+    safe_comp_ratio = max(1.1, min(5.0, float(compression_ratio_threshold)))
+    safe_log_prob = max(-5.0, min(0.0, float(log_prob_threshold)))
+    base_prompt = build_singing_prompt(song_title, song_artist, norm_lang)
+    extra_prompt = (custom_prompt or "").strip()
+    prompt = f"{base_prompt} {extra_prompt}".strip() if extra_prompt else base_prompt
     spans = parse_vocal_interval_spans(intervals_obj)
 
     model = None
@@ -1328,9 +1347,9 @@ def generate_lrc_from_vocal(
                 initial_prompt=prompt,
                 word_timestamps=True,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-                compression_ratio_threshold=2.2,
-                logprob_threshold=-1.2,
+                no_speech_threshold=safe_no_speech,
+                compression_ratio_threshold=safe_comp_ratio,
+                logprob_threshold=safe_log_prob,
                 fp16=use_cuda,
                 verbose=False,
             )
@@ -1338,13 +1357,15 @@ def generate_lrc_from_vocal(
             for seg in result.get("segments") or []:
                 word_list = []
                 for w in seg.get("words") or []:
-                    w_txt = normalize_chinese_script(str(w.get("word", "") or ""), detected_lang)
+                    raw_w = str(w.get("word", "") or "")
+                    w_txt = normalize_chinese_script(raw_w, detected_lang) if normalize_zh else raw_w
                     word_list.append({
                         "start": float(w.get("start", seg.get("start", 0.0)) or 0.0),
                         "end": float(w.get("end", seg.get("end", 0.0)) or 0.0),
                         "word": w_txt,
                     })
-                seg_txt = normalize_chinese_script(str(seg.get("text", "") or ""), detected_lang)
+                raw_s = str(seg.get("text", "") or "")
+                seg_txt = normalize_chinese_script(raw_s, detected_lang) if normalize_zh else raw_s
                 raw_segments.append({
                     "start": float(seg.get("start", 0.0) or 0.0),
                     "end": float(seg.get("end", 0.0) or 0.0),
@@ -1415,22 +1436,24 @@ def generate_lrc_from_vocal(
                 vad_parameters={"min_silence_duration_ms": 450, "speech_pad_ms": 220},
                 word_timestamps=True,
                 condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-                compression_ratio_threshold=2.2,
-                log_prob_threshold=-1.2,
+                no_speech_threshold=safe_no_speech,
+                compression_ratio_threshold=safe_comp_ratio,
+                log_prob_threshold=safe_log_prob,
             )
             detected_lang = str(getattr(info, "language", "") or norm_lang)
             for seg in seg_iter:
                 word_list = []
                 if getattr(seg, "words", None):
                     for w in seg.words:
-                        w_txt = normalize_chinese_script(str(getattr(w, "word", "") or ""), detected_lang)
+                        raw_w = str(getattr(w, "word", "") or "")
+                        w_txt = normalize_chinese_script(raw_w, detected_lang) if normalize_zh else raw_w
                         word_list.append({
                             "start": float(getattr(w, "start", seg.start) or 0.0),
                             "end": float(getattr(w, "end", seg.end) or 0.0),
                             "word": w_txt,
                         })
-                seg_txt = normalize_chinese_script(str(getattr(seg, "text", "") or ""), detected_lang)
+                raw_s = str(getattr(seg, "text", "") or "")
+                seg_txt = normalize_chinese_script(raw_s, detected_lang) if normalize_zh else raw_s
                 raw_segments.append({
                     "start": float(getattr(seg, "start", 0.0) or 0.0),
                     "end": float(getattr(seg, "end", 0.0) or 0.0),
@@ -1442,6 +1465,8 @@ def generate_lrc_from_vocal(
             raw_segments,
             vocal_spans=spans,
             duration_sec=duration_sec,
+            pause_gap_sec=safe_pause,
+            max_line_units=safe_line_units,
         )
         if not ktv_lines:
             return {

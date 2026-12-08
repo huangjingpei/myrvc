@@ -50,6 +50,7 @@ from tools.pymss_webui import (
     pymss_separate as _pymss_separate_core,
     stop_pymss_separation as _stop_pymss_separation_core,
 )
+from tools.lrc_webui import build_lrc_webui_tab
 from tools.file_io import read_text
 from tools.process_utils import kill_process_tree
 from tools.multispeaker import (
@@ -2279,6 +2280,7 @@ with gr.Blocks(title="RVC WebUI", css=TRAINING_INFO_CSS) as app:
                         [vc_output4, pymss_progress, but2, stop_pymss_button],
                         queue=False,
                     )
+        build_lrc_webui_tab(gr, i18n)
         with gr.TabItem(i18n("训练")):
             gr.Markdown(
                 value=i18n(
