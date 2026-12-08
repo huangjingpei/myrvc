@@ -33,6 +33,7 @@ from compute_agent.song_separator import (
     load_audio_48k_stereo,
 )
 from compute_agent.vgfeat_extractor import extract_vgfeat_and_intervals
+from compute_agent.lrc_generator import DEFAULT_ASR_MODEL, generate_lrc_from_vocal
 
 
 def _emit_stage(stage: str, pct: int, message: str) -> None:
@@ -162,6 +163,14 @@ def run_pipeline(
     bitrate_kbps = max(128, min(320, int(cfg_dict.get("accompBitrateKbps", 320))))
     gpu_mem_limit_mb = max(1024, min(32768, int(cfg_dict.get("ortGpuMemLimitMb", 6144))))
     keep_dry_vocal = bool(cfg_dict.get("keepDryVocalInStorage", False))
+    auto_generate_lrc = bool(cfg_dict.get("autoGenerateLrc", cfg_dict.get("auto_generate_lrc", True)))
+    lrc_enhanced_format = bool(cfg_dict.get("lrcEnhancedFormat", cfg_dict.get("lrc_enhanced_format", True)))
+    skip_auto_lrc = bool(cfg_dict.get("skipAutoLrc", cfg_dict.get("skip_auto_lrc", False)))
+    lrc_asr_model = str(cfg_dict.get("lrcAsrModel", cfg_dict.get("lrc_asr_model", DEFAULT_ASR_MODEL)) or DEFAULT_ASR_MODEL).strip()
+    lrc_asr_language = str(cfg_dict.get("lrcAsrLanguage", cfg_dict.get("lrc_asr_language", "auto")) or "auto").strip().lower()
+    lrc_asr_beam_size = max(1, min(8, int(cfg_dict.get("lrcAsrBeamSize", cfg_dict.get("lrc_asr_beam_size", 5)) or 5)))
+    song_title = str(cfg_dict.get("songTitle", cfg_dict.get("song_title", "")) or "").strip()
+    song_artist = str(cfg_dict.get("songArtist", cfg_dict.get("song_artist", "")) or "").strip()
     auto_download = os.environ.get("VG_AGENT_AUTO_DOWNLOAD_SEP_MODELS", "0").strip() == "1"
 
     _emit_stage("SEPARATING", 12, f"解码原曲并重采样至 48 kHz: {source_path.name}")
@@ -275,6 +284,39 @@ def run_pipeline(
         rms_gate_db=gate_db,
         progress_cb=lambda m, p: _emit_stage("EXTRACTING_VGFEAT", p, m),
     )
+
+    # Stage 2.5：基于已分离纯干声 + intervals.json 执行非阻断 AI 歌词识别（已有精校歌词或关闭开关则直接跳过）
+    lrc_path = out_dir / "lyrics.lrc"
+    lrc_info: Dict[str, Any]
+    if skip_auto_lrc:
+        lrc_info = {"status": "skipped_existing", "reason": "母带已存在精校歌词，跳过 AI 识别", "lrc_path": None, "line_count": 0, "language": "", "elapsed_sec": 0.0}
+    elif not auto_generate_lrc:
+        lrc_info = {"status": "skipped_disabled", "reason": "后台已关闭自动生成歌词开关", "lrc_path": None, "line_count": 0, "language": "", "elapsed_sec": 0.0}
+    else:
+        intervals_obj = None
+        if iv_path.is_file():
+            try:
+                intervals_obj = json.loads(iv_path.read_text(encoding="utf-8"))
+            except Exception:
+                intervals_obj = None
+        lrc_info = generate_lrc_from_vocal(
+            repo_root=repo_root,
+            dry_vocal_path=vocal_wav,
+            out_lrc_path=lrc_path,
+            song_title=song_title,
+            song_artist=song_artist,
+            intervals_obj=intervals_obj,
+            duration_sec=float(vf_info.get("duration_sec") or dur_sec),
+            model_name=lrc_asr_model,
+            language=lrc_asr_language,
+            beam_size=lrc_asr_beam_size,
+            enhanced_lrc=lrc_enhanced_format,
+            device="auto",
+            progress_cb=lambda m, p: _emit_stage("EXTRACTING_VGFEAT", p, m),
+        )
+        if lrc_info.get("status") != "generated" and lrc_info.get("reason"):
+            print(f"[MEDIA_LRC_WARN] {lrc_info['reason']}", flush=True)
+
     vocal_wav.unlink(missing_ok=True)
 
     meta = {
@@ -290,6 +332,13 @@ def run_pipeline(
         "intervals_filename": iv_path.name,
         "interval_count": vf_info["interval_count"],
         "clean_vocal_filename": clean_vocal_out.name if clean_vocal_out else None,
+        "lrc_filename": lrc_path.name if lrc_info.get("status") == "generated" and lrc_path.is_file() else None,
+        "lrc_status": lrc_info.get("status", "skipped"),
+        "lrc_enhanced": bool(lrc_info.get("enhanced", False)),
+        "lrc_line_count": int(lrc_info.get("line_count", 0) or 0),
+        "lrc_language": str(lrc_info.get("language", "") or ""),
+        "lrc_elapsed_sec": float(lrc_info.get("elapsed_sec", 0.0) or 0.0),
+        "lrc_reason": str(lrc_info.get("reason", "") or ""),
         "sample_rate": INTERNAL_SAMPLE_RATE,
         "duration_frames": int(vf_info["total_frames_48k"]),
         "duration_sec": vf_info["duration_sec"],

@@ -33,6 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from compute_agent.cache_cleaner import validate_managed_media_key
 from compute_agent.job_runner import _tail_text, sha256_file
+from compute_agent.lrc_generator import check_asr_status
 from compute_agent.process_guard import assign_child_to_kill_on_close
 from compute_agent.song_separator import BUILTIN_MODEL_SPECS
 from compute_agent.vgfeat_extractor import check_vgfeat_models
@@ -46,6 +47,7 @@ ALLOWED_MEDIA_ARTIFACTS = {
     "accomp.wav",
     "features.vgfeat",
     "intervals.json",
+    "lyrics.lrc",
     "meta.json",
     "clean_vocal.mp3",
 }
@@ -183,6 +185,7 @@ def check_media_models_status(repo_root: Path) -> Dict[str, Any]:
         if not (sep_dir / BUILTIN_MODEL_SPECS[k].filename).is_file()
     ]
     vf = check_vgfeat_models(repo_root)
+    asr = check_asr_status(repo_root)
     sep_ready = len(missing_sep) == 0 or os.environ.get("VG_AGENT_AUTO_DOWNLOAD_SEP_MODELS", "0").strip() == "1"
     return {
         "ready": bool(sep_ready and vf["ready"]),
@@ -191,6 +194,11 @@ def check_media_models_status(repo_root: Path) -> Dict[str, Any]:
         "vgfeat_ready": vf["ready"],
         "vgfeat_backend": vf["backend"],
         "missing_vgfeat": vf["missing"],
+        "asr_ready": asr["ready"],
+        "asr_installed": asr["installed"],
+        "asr_local_ready": asr["local_ready"],
+        "asr_model": asr["model"],
+        "asr_available_models": asr.get("available_local_models", []),
     }
 
 
@@ -607,6 +615,17 @@ class MediaJobRunner:
                     "sha256": sha256_file(cv_p),
                     "size_bytes": int(cv_p.stat().st_size),
                     "download_path": f"/api/v1/media/jobs/{job_id}/artifacts/{cv_name}",
+                }
+            lrc_name = meta.get("lrc_filename")
+            if lrc_name and (out_dir / lrc_name).is_file() and (out_dir / lrc_name).stat().st_size > 0:
+                lrc_p = out_dir / lrc_name
+                artifacts["lrc"] = {
+                    "filename": lrc_name,
+                    "sha256": sha256_file(lrc_p),
+                    "size_bytes": int(lrc_p.stat().st_size),
+                    "line_count": int(meta.get("lrc_line_count", 0) or 0),
+                    "language": str(meta.get("lrc_language", "") or ""),
+                    "download_path": f"/api/v1/media/jobs/{job_id}/artifacts/{lrc_name}",
                 }
 
             self._update_job(

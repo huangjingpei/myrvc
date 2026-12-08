@@ -365,6 +365,8 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Media artifact not available: {filename}")
         if filename.endswith(".json"):
             media_type = "application/json"
+        elif filename.endswith(".lrc"):
+            media_type = "text/plain; charset=utf-8"
         elif filename.endswith(".mp3"):
             media_type = "audio/mpeg"
         elif filename.endswith(".wav"):
