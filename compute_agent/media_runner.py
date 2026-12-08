@@ -501,6 +501,31 @@ class MediaJobRunner:
             proc_env = os.environ.copy()
             proc_env["PYTHONIOENCODING"] = "utf-8"
             proc_env["RVC_CUDA_GRAPH"] = "0"
+            if os.name == "nt":
+                # 启动切歌子进程前把虚拟环境的 nvidia/*/bin 与 torch/lib 置于 PATH 最前，
+                # 确保 onnxruntime-gpu 1.18 (cu118) 优先加载 .venv 自带的 CUDA 11.8 / cuDNN 8 DLL 而非系统错配 CUDA_PATH
+                py_p = Path(self.python_exe).resolve()
+                sp_candidates = [
+                    py_p.parent.parent / "Lib" / "site-packages",
+                    py_p.parent / "Lib" / "site-packages",
+                ]
+                dll_dirs: List[str] = []
+                for sp in sp_candidates:
+                    nv_root = sp / "nvidia"
+                    if nv_root.is_dir():
+                        for name in ("cuda_runtime", "cublas", "cufft", "cuda_nvrtc", "cudnn"):
+                            bdir = nv_root / name / "bin"
+                            if bdir.is_dir():
+                                dll_dirs.append(str(bdir))
+                        for child in sorted(nv_root.iterdir()):
+                            bdir = child / "bin"
+                            if bdir.is_dir() and str(bdir) not in dll_dirs:
+                                dll_dirs.append(str(bdir))
+                    tlib = sp / "torch" / "lib"
+                    if tlib.is_dir() and str(tlib) not in dll_dirs:
+                        dll_dirs.append(str(tlib))
+                if dll_dirs:
+                    proc_env["PATH"] = os.pathsep.join(dll_dirs) + os.pathsep + proc_env.get("PATH", "")
             log_fh = console_log.open("wb")
             kwargs: Dict[str, Any] = {
                 "cwd": str(self.repo_root),

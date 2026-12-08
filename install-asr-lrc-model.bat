@@ -86,8 +86,8 @@ if errorlevel 1 goto :pip_failed
 if errorlevel 1 goto :pip_failed
 
 echo.
-echo [2/3] 正在校验 PyTorch CUDA 11.8 GPU、ONNXRuntime-GPU 与 openai-whisper 可用性...
-"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import torch, whisper, onnxruntime as ort; print(f'[自检] openai-whisper OK | torch: {torch.__version__} CUDA={torch.cuda.is_available()} | ORT: {ort.__version__} {ort.get_available_providers()}')"
+echo [2/3] 正在校验 PyTorch CUDA 11.8 GPU、ONNXRuntime-GPU (cu118 DLL 预加载) 与 openai-whisper 可用性...
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys; sys.path.insert(0, '.'); from compute_agent.song_separator import preload_venv_cuda_dlls; dirs = preload_venv_cuda_dlls(); import torch, whisper, onnxruntime as ort; print(f'[自检] openai-whisper OK | torch: {torch.__version__} CUDA={torch.cuda.is_available()} | ORT: {ort.__version__} {ort.get_available_providers()} | CUDA DLL dirs={len(dirs)}')"
 if errorlevel 1 (
     echo [错误] 依赖导入自检失败，请检查上方报错信息。
     pause

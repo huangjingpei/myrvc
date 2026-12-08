@@ -37,9 +37,117 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import librosa
 import numpy as np
-import onnxruntime as ort
 import scipy.signal
 import soundfile as sf
+
+_ORT_DLL_HANDLES: List[Any] = []
+_ORT_CUDA_DLLS_PRELOADED = False
+
+
+def preload_venv_cuda_dlls() -> List[str]:
+    """
+    Windows 关键修复：requirments_cu118_py312.txt 将 CUDA 11.8 / cuDNN 8 DLL 安装在
+    `.venv/Lib/site-packages/nvidia/*/bin/`（不在系统 PATH 中）。
+    onnxruntime-gpu 1.18.x 创建 CUDAExecutionProvider 时依赖 Windows LoadLibrary 查找
+    cublas64_11.dll / cudnn64_8.dll / cufft64_10.dll / cudart64_110.dll；若未把虚拟环境的
+    nvidia/*/bin 置于 PATH 最前面并预加载，就会因命中错误的系统 CUDA_PATH 或找不到 cuDNN 8
+    抛出 `CUDA_PATH is set but CUDA wasnt able to be loaded`。
+    """
+    global _ORT_CUDA_DLLS_PRELOADED
+    if os.name != "nt" or _ORT_CUDA_DLLS_PRELOADED:
+        return []
+    _ORT_CUDA_DLLS_PRELOADED = True
+
+    import ctypes
+
+    candidates: List[Path] = []
+    # 1) 优先扫描当前 Python 环境的 site-packages/nvidia/*/bin 与 torch/lib
+    py_prefix = Path(sys.prefix)
+    sp_roots: List[Path] = [py_prefix / "Lib" / "site-packages"]
+    for sp_str in list(sys.path):
+        if sp_str:
+            sp_roots.append(Path(sp_str))
+
+    # 按依赖顺序优先放 runtime -> cublas -> cufft -> nvrtc -> cudnn
+    nv_order = ("cuda_runtime", "cublas", "cufft", "cuda_nvrtc", "cudnn")
+    for sp in sp_roots:
+        nv_root = sp / "nvidia"
+        if nv_root.is_dir():
+            for name in nv_order:
+                bdir = nv_root / name / "bin"
+                if bdir.is_dir():
+                    candidates.append(bdir)
+            try:
+                for child in sorted(nv_root.iterdir()):
+                    bdir = child / "bin"
+                    if bdir.is_dir():
+                        candidates.append(bdir)
+            except OSError:
+                pass
+        torch_lib = sp / "torch" / "lib"
+        if torch_lib.is_dir():
+            candidates.append(torch_lib)
+
+    seen: set = set()
+    added: List[str] = []
+    prepend_dirs: List[str] = []
+    cur_path = os.environ.get("PATH", "")
+    cur_path_low = cur_path.lower()
+    for d in candidates:
+        try:
+            rd = d.resolve()
+        except OSError:
+            continue
+        key = str(rd).lower()
+        if key in seen or not rd.is_dir():
+            continue
+        seen.add(key)
+        ds = str(rd)
+        try:
+            if hasattr(os, "add_dll_directory"):
+                _ORT_DLL_HANDLES.append(os.add_dll_directory(ds))
+        except Exception:
+            pass
+        if ds.lower() not in cur_path_low:
+            prepend_dirs.append(ds)
+        added.append(ds)
+
+    if prepend_dirs:
+        os.environ["PATH"] = os.pathsep.join(prepend_dirs) + os.pathsep + cur_path
+
+    # 按底层依赖顺序主动预加载核心 CUDA/cuDNN DLL，确保 Windows LoadLibrary 直接复用 .venv 正确版本
+    preload_patterns = (
+        "cudart64_*.dll",
+        "cublasLt64_*.dll",
+        "cublas64_*.dll",
+        "cufft64_*.dll",
+        "nvrtc-builtins64_*.dll",
+        "nvrtc64_*.dll",
+        "zlibwapi.dll",
+        "cudnn64_*.dll",
+        "cudnn_ops_infer64_*.dll",
+        "cudnn_cnn_infer64_*.dll",
+        "cudnn_ops64_*.dll",
+        "cudnn_cnn64_*.dll",
+    )
+    loaded_names: set = set()
+    for pat in preload_patterns:
+        for ds in added:
+            dpath = Path(ds)
+            for dll in sorted(dpath.glob(pat)):
+                low_name = dll.name.lower()
+                if low_name in loaded_names:
+                    continue
+                try:
+                    ctypes.WinDLL(str(dll))
+                    loaded_names.add(low_name)
+                except OSError:
+                    pass
+    return added
+
+
+preload_venv_cuda_dlls()
+import onnxruntime as ort
 
 INTERNAL_SAMPLE_RATE = 48000
 MODEL_SAMPLE_RATE = 44100
@@ -383,7 +491,20 @@ class MdxOnnxRunner:
             opts.intra_op_num_threads = threads
 
         providers = build_ort_providers(device=device, gpu_id=gpu_id, gpu_mem_limit_mb=gpu_mem_limit_mb)
-        self.session = ort.InferenceSession(str(self.model_path), sess_options=opts, providers=providers)
+        try:
+            self.session = ort.InferenceSession(str(self.model_path), sess_options=opts, providers=providers)
+        except Exception as exc:
+            has_cuda_req = any((p[0] if isinstance(p, tuple) else p) == "CUDAExecutionProvider" for p in providers)
+            if device == "auto" and has_cuda_req:
+                print(
+                    f"[ORT_CUDA_WARN] CUDAExecutionProvider 初始化失败，已自动降级为 CPUExecutionProvider：{exc}",
+                    flush=True,
+                )
+                self.session = ort.InferenceSession(
+                    str(self.model_path), sess_options=opts, providers=["CPUExecutionProvider"]
+                )
+            else:
+                raise
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
         self.active_providers = self.session.get_providers()

@@ -31,8 +31,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-import onnxruntime as ort
 import soundfile as sf
+try:
+    from compute_agent.song_separator import preload_venv_cuda_dlls
+    preload_venv_cuda_dlls()
+except Exception:
+    pass
+import onnxruntime as ort
 from scipy.signal import filtfilt, resample_poly
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
