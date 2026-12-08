@@ -264,6 +264,175 @@ def _download_from_modelscope(model_name: str, output_dir: Path) -> Optional[str
     return None
 
 
+# OpenAI Whisper (PyTorch .pt) 国内直连魔搭 ModelScope + 官方 Azure CDN 备份
+# 适用于 cu118 环境直接复用现有 torch==2.7.1+cu118 GPU（零 CUDA 12 依赖，绝不污染 cu118 / onnxruntime-gpu 1.18）
+_OPENAI_WHISPER_PT_SPECS: Dict[str, Dict[str, Any]] = {
+    "large-v3-turbo": {
+        "filename": "large-v3-turbo.pt",
+        "whisper_alias": "turbo",
+        "size": 1617941637,
+        "urls": (
+            "https://modelscope.cn/models/iic/Whisper-large-v3-turbo/resolve/master/large-v3-turbo.pt",
+            "https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt",
+        ),
+    },
+    "turbo": {
+        "filename": "large-v3-turbo.pt",
+        "whisper_alias": "turbo",
+        "size": 1617941637,
+        "urls": (
+            "https://modelscope.cn/models/iic/Whisper-large-v3-turbo/resolve/master/large-v3-turbo.pt",
+            "https://openaipublic.azureedge.net/main/whisper/models/aff26ae408abcba5fbf8813c21e62b0941638c5f6eebfb145be0c9839262a19a/large-v3-turbo.pt",
+        ),
+    },
+    "large-v3": {
+        "filename": "large-v3.pt",
+        "whisper_alias": "large-v3",
+        "size": 3087371615,
+        "urls": (
+            "https://modelscope.cn/models/iic/Whisper-large-v3/resolve/master/large-v3.pt",
+            "https://openaipublic.azureedge.net/main/whisper/models/e5b1a55b89c1367dacf97e3e19bfd829a01529dbfdeefa8caeb59b3f1b81dadb/large-v3.pt",
+        ),
+    },
+    "medium": {
+        "filename": "medium.pt",
+        "whisper_alias": "medium",
+        "size": None,
+        "urls": (
+            "https://openaipublic.azureedge.net/main/whisper/models/345ae4da62f9b3d59415adc60127b97c714f32e89e936602e85993674d08dcb1/medium.pt",
+        ),
+    },
+    "small": {
+        "filename": "small.pt",
+        "whisper_alias": "small",
+        "size": None,
+        "urls": (
+            "https://openaipublic.azureedge.net/main/whisper/models/9ecf779972d90ba49c06d968637d720dd632c55bbf19d441fb42bf17a411e794/small.pt",
+        ),
+    },
+    "base": {
+        "filename": "base.pt",
+        "whisper_alias": "base",
+        "size": None,
+        "urls": (
+            "https://openaipublic.azureedge.net/main/whisper/models/ed3a0b6b1c0edf879ad9b11b1af5a0e6ab5db9205f891f668f8b0e6c6326e34e/base.pt",
+        ),
+    },
+    "tiny": {
+        "filename": "tiny.pt",
+        "whisper_alias": "tiny",
+        "size": None,
+        "urls": (
+            "https://openaipublic.azureedge.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt",
+        ),
+    },
+}
+
+
+def download_pytorch_whisper_pt(model_name: str, asr_root: Path) -> str:
+    """下载 OpenAI Whisper PyTorch (.pt) 权重至 assets/asr/<model>.pt（优先 ModelScope 国内 CDN，支持断点续传）。"""
+    clean_name = (model_name or DEFAULT_ASR_MODEL).strip().lower() or DEFAULT_ASR_MODEL
+    spec = _OPENAI_WHISPER_PT_SPECS.get(clean_name)
+    if not spec:
+        raise ValueError(f"不支持的 PyTorch Whisper 模型名: {model_name}")
+    asr_root.mkdir(parents=True, exist_ok=True)
+    dest = asr_root / str(spec["filename"])
+    expected_size = spec.get("size")
+    last_err: Optional[Exception] = None
+    for url in spec["urls"]:
+        try:
+            src_label = "ModelScope 国内高速源" if "modelscope.cn" in url else "OpenAI Azure CDN"
+            print(f"[{src_label}] 下载 {dest.name} -> {dest}", flush=True)
+            _download_file_resumable(url, dest, expected_size=expected_size)
+            if dest.is_file() and dest.stat().st_size > 1024 * 1024:
+                return str(dest.resolve())
+        except Exception as exc:
+            last_err = exc
+            print(f"[下载源重试] {url} 失败: {exc}", flush=True)
+    raise RuntimeError(f"所有 PyTorch Whisper 模型源均下载失败: {last_err}")
+
+
+def resolve_pytorch_whisper_pt(repo_root: Path, model_name: str) -> Tuple[str, bool]:
+    """解析本地 PyTorch Whisper .pt 权重路径，返回 (pt_path_or_alias, is_local_file)。"""
+    clean_name = (model_name or DEFAULT_ASR_MODEL).strip() or DEFAULT_ASR_MODEL
+    direct = Path(clean_name)
+    if direct.is_file() and direct.suffix.lower() == ".pt":
+        return str(direct.resolve()), True
+
+    low = clean_name.lower()
+    spec = _OPENAI_WHISPER_PT_SPECS.get(low)
+    cand_names: List[str] = []
+    if spec:
+        cand_names.append(str(spec["filename"]))
+        alias = str(spec["whisper_alias"])
+        if f"{alias}.pt" not in cand_names:
+            cand_names.append(f"{alias}.pt")
+    if f"{clean_name}.pt" not in cand_names:
+        cand_names.append(f"{clean_name}.pt")
+
+    search_dirs: List[Path] = []
+    env_dir = (os.environ.get("VG_AGENT_WHISPER_MODEL_DIR") or "").strip()
+    if env_dir:
+        search_dirs.append(Path(env_dir))
+    search_dirs.append(Path(repo_root) / "assets" / "asr")
+
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for fn in cand_names:
+            p = d / fn
+            if p.is_file() and p.stat().st_size > 1024 * 1024:
+                return str(p.resolve()), True
+
+    alias_fallback = str(spec["whisper_alias"]) if spec else clean_name
+    return alias_fallback, False
+
+
+def _load_audio_16k_mono_float32(
+    dry_vocal_path: Path,
+    vocal_spans: Sequence[Tuple[float, float]] = (),
+) -> Any:
+    """
+    直接用 soundfile + scipy 将已分离的 48kHz 纯干声重采样为 16kHz 单声道 float32 numpy 数组，
+    免除外部 ffmpeg 子进程依赖；同时结合 Stage 2 的 intervals.json 将纯前奏/间奏静音置零，
+    防止 PyTorch Whisper 在长前奏中产生幻觉字幕。
+    """
+    import math
+    import numpy as np
+    import soundfile as sf
+
+    audio, sr = sf.read(str(dry_vocal_path), dtype="float32", always_2d=False)
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1, dtype=np.float32)
+    else:
+        audio = np.asarray(audio, dtype=np.float32)
+
+    target_sr = 16000
+    sr_int = int(sr)
+    if sr_int != target_sr and audio.size > 0:
+        try:
+            from scipy.signal import resample_poly
+            g = math.gcd(sr_int, target_sr)
+            audio = resample_poly(audio, target_sr // g, sr_int // g).astype(np.float32, copy=False)
+        except Exception:
+            import librosa
+            audio = librosa.resample(audio, orig_sr=sr_int, target_sr=target_sr).astype(np.float32, copy=False)
+
+    # 利用 Stage 2 精确人声发声区间（外扩 ±0.8s 留出字头字尾余量）屏蔽纯前奏/间奏残余噪声
+    if vocal_spans and audio.size > 0:
+        mask = np.zeros(audio.size, dtype=bool)
+        pad_sec = 0.8
+        for b, e in vocal_spans:
+            i0 = max(0, int((float(b) - pad_sec) * target_sr))
+            i1 = min(audio.size, int((float(e) + pad_sec) * target_sr))
+            if i1 > i0:
+                mask[i0:i1] = True
+        if mask.any():
+            audio = np.where(mask, audio, np.float32(0.0))
+
+    return np.ascontiguousarray(audio, dtype=np.float32)
+
+
 def download_asr_model_to_dir(model_name: str, output_dir: Path) -> str:
     """下载 CTranslate2 ASR 模型至离线目录：国内优先走 ModelScope 阿里云 CDN（支持断点续传），失败再回退 HF。"""
     clean_name = (model_name or DEFAULT_ASR_MODEL).strip() or DEFAULT_ASR_MODEL
@@ -901,23 +1070,28 @@ def resolve_asr_model_ref(repo_root: Path, model_name: str) -> Tuple[str, bool]:
 
 
 def list_local_asr_models(repo_root: Path) -> List[str]:
-    """扫描本地离线目录（VG_AGENT_WHISPER_MODEL_DIR 及 assets/asr/*）下所有含 model.bin 的模型名。"""
+    """扫描本地离线目录（VG_AGENT_WHISPER_MODEL_DIR 及 assets/asr/*）下所有 CTranslate2 目录与 PyTorch .pt 权重。"""
     found: List[str] = []
     seen: set = set()
+
+    def _add(name: str) -> None:
+        if name and name not in seen:
+            seen.add(name)
+            found.append(name)
 
     def _scan_dir(base: Path) -> None:
         if not base.is_dir():
             return
-        if (base / "model.bin").is_file() and base.name not in seen:
-            seen.add(base.name)
-            found.append(base.name)
+        if (base / "model.bin").is_file():
+            _add(base.name)
         try:
             for child in sorted(base.iterdir()):
-                if child.name.startswith("_") or not child.is_dir():
+                if child.name.startswith("_"):
                     continue
-                if (child / "model.bin").is_file() and child.name not in seen:
-                    seen.add(child.name)
-                    found.append(child.name)
+                if child.is_dir() and (child / "model.bin").is_file():
+                    _add(child.name)
+                elif child.is_file() and child.suffix.lower() == ".pt" and child.stat().st_size > 1024 * 1024:
+                    _add(child.stem)
         except OSError:
             pass
 
@@ -928,22 +1102,43 @@ def list_local_asr_models(repo_root: Path) -> List[str]:
     return found
 
 
-def check_asr_status(repo_root: Path, model_name: str = DEFAULT_ASR_MODEL) -> Dict[str, Any]:
-    """轻量检查算力机 ASR 可用性（扫描 assets/asr/* 任意已安装离线模型，供 /api/v1/health 展示）。"""
+def _has_openai_whisper_pkg() -> bool:
     try:
         import importlib.util
-        pkg_ok = importlib.util.find_spec("faster_whisper") is not None
+        if importlib.util.find_spec("whisper") is None:
+            return False
+        import whisper  # type: ignore[import-not-found]
+        return callable(getattr(whisper, "load_model", None))
     except Exception:
-        pkg_ok = False
-    model_ref, is_local = resolve_asr_model_ref(repo_root, model_name)
+        return False
+
+
+def check_asr_status(repo_root: Path, model_name: str = DEFAULT_ASR_MODEL) -> Dict[str, Any]:
+    """轻量检查算力机 ASR 可用性（兼容 openai-whisper PyTorch GPU 与 faster-whisper 双后端）。"""
+    try:
+        import importlib.util
+        faster_ok = importlib.util.find_spec("faster_whisper") is not None
+    except Exception:
+        faster_ok = False
+    openai_ok = _has_openai_whisper_pkg()
+    pkg_ok = faster_ok or openai_ok
+    backends: List[str] = []
+    if openai_ok:
+        backends.append("openai_whisper")
+    if faster_ok:
+        backends.append("faster_whisper")
+
+    ct2_ref, ct2_local = resolve_asr_model_ref(repo_root, model_name)
+    pt_ref, pt_local = resolve_pytorch_whisper_pt(repo_root, model_name)
     available_local = list_local_asr_models(repo_root)
-    any_local = is_local or len(available_local) > 0
+    any_local = ct2_local or pt_local or len(available_local) > 0
     return {
         "installed": pkg_ok,
-        "model": model_name if is_local else (available_local[0] if available_local else model_name),
+        "backends": backends,
+        "model": model_name if (ct2_local or pt_local) else (available_local[0] if available_local else model_name),
         "local_ready": any_local,
         "available_local_models": available_local,
-        "model_ref": model_ref,
+        "model_ref": pt_ref if pt_local else ct2_ref,
         "ready": bool(pkg_ok and (any_local or os.environ.get("VG_AGENT_AUTO_DOWNLOAD_ASR", "1").strip() == "1")),
     }
 
@@ -974,6 +1169,63 @@ def _select_device_and_compute(device: str = "auto") -> Tuple[str, str]:
     return "cpu", "int8"
 
 
+def _choose_asr_backend(
+    repo_root: Path,
+    model_name: str,
+    device: str = "auto",
+) -> Tuple[str, bool, bool]:
+    """
+    智能选择 ASR 推理后端，返回 (backend, ct2_cuda_ok, torch_cuda_ok)：
+    - CUDA 12 环境（ctranslate2 可见 GPU）且存在 CTranslate2 离线模型：优先 faster_whisper (cuda)；
+    - CUDA 11.8 环境（torch 可见 GPU 而 ctranslate2 为 0）或存在本地 .pt 权重：优先 openai_whisper (torch GPU)，
+      直接复用 myrvc 现有的 torch==2.7.1+cu118，零 CUDA 12 冲突；
+    - 两者皆无 GPU 时按已安装与离线权重情况自动回退。
+    """
+    ensure_windows_cuda_dll_dirs()
+    try:
+        import importlib.util
+        faster_ok = importlib.util.find_spec("faster_whisper") is not None
+    except Exception:
+        faster_ok = False
+    openai_ok = _has_openai_whisper_pkg()
+
+    pref_backend = (os.environ.get("VG_AGENT_ASR_BACKEND") or "auto").strip().lower()
+    pref_dev = (device or "auto").strip().lower()
+
+    torch_cuda = False
+    ct2_cuda = False
+    if pref_dev != "cpu":
+        try:
+            import torch
+            torch_cuda = bool(torch.cuda.is_available())
+        except Exception:
+            torch_cuda = False
+        if faster_ok:
+            try:
+                import ctranslate2
+                ct2_cuda = ctranslate2.get_cuda_device_count() > 0
+            except Exception:
+                ct2_cuda = False
+
+    if pref_backend in ("openai_whisper", "whisper", "pytorch") and openai_ok:
+        return "openai_whisper", ct2_cuda, torch_cuda
+    if pref_backend in ("faster_whisper", "ct2", "ctranslate2") and faster_ok:
+        return "faster_whisper", ct2_cuda, torch_cuda
+
+    _, ct2_local = resolve_asr_model_ref(repo_root, model_name)
+    _, pt_local = resolve_pytorch_whisper_pt(repo_root, model_name)
+
+    if faster_ok and ct2_cuda and (ct2_local or not pt_local):
+        return "faster_whisper", ct2_cuda, torch_cuda
+    if openai_ok and (torch_cuda or pt_local):
+        return "openai_whisper", ct2_cuda, torch_cuda
+    if faster_ok:
+        return "faster_whisper", ct2_cuda, torch_cuda
+    if openai_ok:
+        return "openai_whisper", ct2_cuda, torch_cuda
+    return "none", ct2_cuda, torch_cuda
+
+
 def generate_lrc_from_vocal(
     repo_root: Path,
     dry_vocal_path: Path,
@@ -991,8 +1243,10 @@ def generate_lrc_from_vocal(
     progress_cb: Optional[Callable[[str, int], None]] = None,
 ) -> Dict[str, Any]:
     """
-    使用 faster-whisper 对已分离纯干声执行 AI 歌词识别并写出标准 UTF-8 .lrc 文件。
-    本函数内置完整异常隔离：任何依赖缺失或推理异常均优雅返回 unavailable_fallback，不抛出阻断异常。
+    对已分离纯干声执行 AI 歌词识别并写出增强型/标准 UTF-8 .lrc 文件：
+    - cu118 环境自动使用 openai-whisper 复用现有 PyTorch CUDA 11.8 GPU；
+    - cu12 环境自动使用 faster-whisper (CTranslate2 CUDA 12 GPU)；
+    - 内置完整异常隔离：依赖缺失或推理异常均优雅返回 fallback，绝不阻断伴奏与 .vgfeat 交付。
     """
     t0 = time.perf_counter()
 
@@ -1013,115 +1267,177 @@ def generate_lrc_from_vocal(
             "elapsed_sec": 0.0,
         }
 
-    ensure_windows_cuda_dll_dirs()
-    try:
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
-    except Exception as exc:
+    backend, ct2_cuda, torch_cuda = _choose_asr_backend(repo_root, model_name, device=device)
+    if backend == "none":
         return {
             "status": "unavailable_fallback",
-            "reason": f"未安装 faster-whisper（请运行 install-asr-lrc-model.bat 安装）：{exc}",
+            "reason": "未安装 openai-whisper 或 faster-whisper（请运行 install-asr-lrc-model.bat 安装）",
             "lrc_path": None,
             "line_count": 0,
             "language": "",
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
 
-    # 国内网络未显式配置 HF_ENDPOINT 时默认使用 hf-mirror 加速下载
-    if not os.environ.get("HF_ENDPOINT") and os.environ.get("VG_AGENT_USE_HF_MIRROR", "1").strip() != "0":
-        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
-
-    model_ref, is_local = resolve_asr_model_ref(repo_root, model_name)
     allow_download = os.environ.get("VG_AGENT_AUTO_DOWNLOAD_ASR", "1").strip() == "1"
-    if not is_local and not allow_download:
-        return {
-            "status": "unavailable_fallback",
-            "reason": f"未在 assets/asr/ 找到离线 ASR 模型 '{model_name}' 且已禁止自动下载",
-            "lrc_path": None,
-            "line_count": 0,
-            "language": "",
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
-
-    asr_cache_dir = Path(repo_root) / "assets" / "asr" / "_hf_cache"
-    asr_cache_dir.mkdir(parents=True, exist_ok=True)
-    dev, compute_type = _select_device_and_compute(device)
     norm_lang = (language or "auto").strip().lower()
     whisper_lang = _resolve_compatible_whisper_lang(model_name, norm_lang)
     safe_beam = max(1, min(8, int(beam_size or 5)))
     prompt = build_singing_prompt(song_title, song_artist, norm_lang)
+    spans = parse_vocal_interval_spans(intervals_obj)
 
     model = None
+    dev = "cpu"
+    compute_type = "fp32"
+    raw_segments: List[Dict[str, Any]] = []
+    detected_lang = norm_lang
+
     try:
-        _report(f"加载 AI 歌词识别模型 ({model_name} / {dev}:{compute_type})...", 88)
-        try:
-            model = WhisperModel(
-                model_ref,
-                device=dev,
-                compute_type=compute_type,
-                download_root=None if is_local else str(asr_cache_dir),
-                local_files_only=is_local,
+        if backend == "openai_whisper":
+            import warnings
+            warnings.filterwarnings("ignore", category=FutureWarning, module="whisper")
+            import whisper  # type: ignore[import-not-found]
+
+            pt_ref, pt_local = resolve_pytorch_whisper_pt(repo_root, model_name)
+            asr_root = Path(repo_root) / "assets" / "asr"
+            if not pt_local:
+                if not allow_download:
+                    return {
+                        "status": "unavailable_fallback",
+                        "reason": f"未在 assets/asr/ 找到离线 PyTorch Whisper 权重 '{model_name}.pt' 且已禁止自动下载",
+                        "lrc_path": None,
+                        "line_count": 0,
+                        "language": "",
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
+                _report(f"首次下载 PyTorch Whisper 模型 ({model_name})...", 87)
+                pt_ref = download_pytorch_whisper_pt(model_name, asr_root)
+
+            use_cuda = (device != "cpu") and torch_cuda
+            dev = "cuda" if use_cuda else "cpu"
+            compute_type = "fp16" if use_cuda else "fp32"
+            _report(f"加载 PyTorch Whisper 模型 ({model_name} / {dev}:{compute_type})...", 88)
+            model = whisper.load_model(pt_ref, device=dev, download_root=str(asr_root))
+
+            _report("正在复用现有 PyTorch GPU 识别纯干声逐字歌词...", 90)
+            audio_16k = _load_audio_16k_mono_float32(dry_vocal_path, vocal_spans=spans)
+            result = model.transcribe(
+                audio_16k,
+                language=whisper_lang,
+                task="transcribe",
+                beam_size=safe_beam,
+                initial_prompt=prompt,
+                word_timestamps=True,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                compression_ratio_threshold=2.2,
+                logprob_threshold=-1.2,
+                fp16=use_cuda,
+                verbose=False,
             )
-        except Exception:
-            # 若显卡不支持 float16（如旧架构），自动回退 int8_float16 或 cpu:int8
-            if dev == "cuda":
-                try:
-                    model = WhisperModel(
-                        model_ref,
-                        device="cuda",
-                        compute_type="int8_float16",
-                        download_root=None if is_local else str(asr_cache_dir),
-                        local_files_only=is_local,
-                    )
-                    compute_type = "int8_float16"
-                except Exception:
-                    model = WhisperModel(
-                        model_ref,
-                        device="cpu",
-                        compute_type="int8",
-                        download_root=None if is_local else str(asr_cache_dir),
-                        local_files_only=is_local,
-                    )
-                    dev, compute_type = "cpu", "int8"
-            else:
-                raise
-
-        _report("正在从已分离纯干声 AI 识别歌词与时间戳...", 90)
-        seg_iter, info = model.transcribe(
-            str(dry_vocal_path),
-            language=whisper_lang,
-            task="transcribe",
-            beam_size=safe_beam,
-            initial_prompt=prompt,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 450, "speech_pad_ms": 220},
-            word_timestamps=True,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.6,
-            compression_ratio_threshold=2.2,
-            log_prob_threshold=-1.2,
-        )
-
-        detected_lang = str(getattr(info, "language", "") or norm_lang)
-        raw_segments: List[Dict[str, Any]] = []
-        for seg in seg_iter:
-            word_list = []
-            if getattr(seg, "words", None):
-                for w in seg.words:
-                    w_txt = normalize_chinese_script(str(getattr(w, "word", "") or ""), detected_lang)
+            detected_lang = str(result.get("language") or norm_lang)
+            for seg in result.get("segments") or []:
+                word_list = []
+                for w in seg.get("words") or []:
+                    w_txt = normalize_chinese_script(str(w.get("word", "") or ""), detected_lang)
                     word_list.append({
-                        "start": float(getattr(w, "start", seg.start) or 0.0),
-                        "end": float(getattr(w, "end", seg.end) or 0.0),
+                        "start": float(w.get("start", seg.get("start", 0.0)) or 0.0),
+                        "end": float(w.get("end", seg.get("end", 0.0)) or 0.0),
                         "word": w_txt,
                     })
-            seg_txt = normalize_chinese_script(str(getattr(seg, "text", "") or ""), detected_lang)
-            raw_segments.append({
-                "start": float(getattr(seg, "start", 0.0) or 0.0),
-                "end": float(getattr(seg, "end", 0.0) or 0.0),
-                "text": seg_txt,
-                "words": word_list,
-            })
+                seg_txt = normalize_chinese_script(str(seg.get("text", "") or ""), detected_lang)
+                raw_segments.append({
+                    "start": float(seg.get("start", 0.0) or 0.0),
+                    "end": float(seg.get("end", 0.0) or 0.0),
+                    "text": seg_txt,
+                    "words": word_list,
+                })
+        else:
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-        spans = parse_vocal_interval_spans(intervals_obj)
+            if not os.environ.get("HF_ENDPOINT") and os.environ.get("VG_AGENT_USE_HF_MIRROR", "1").strip() != "0":
+                os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+
+            model_ref, is_local = resolve_asr_model_ref(repo_root, model_name)
+            if not is_local and not allow_download:
+                return {
+                    "status": "unavailable_fallback",
+                    "reason": f"未在 assets/asr/ 找到离线 ASR 模型 '{model_name}' 且已禁止自动下载",
+                    "lrc_path": None,
+                    "line_count": 0,
+                    "language": "",
+                    "elapsed_sec": round(time.perf_counter() - t0, 2),
+                }
+
+            asr_cache_dir = Path(repo_root) / "assets" / "asr" / "_hf_cache"
+            asr_cache_dir.mkdir(parents=True, exist_ok=True)
+            dev, compute_type = _select_device_and_compute(device)
+
+            _report(f"加载 Faster-Whisper 模型 ({model_name} / {dev}:{compute_type})...", 88)
+            try:
+                model = WhisperModel(
+                    model_ref,
+                    device=dev,
+                    compute_type=compute_type,
+                    download_root=None if is_local else str(asr_cache_dir),
+                    local_files_only=is_local,
+                )
+            except Exception:
+                if dev == "cuda":
+                    try:
+                        model = WhisperModel(
+                            model_ref,
+                            device="cuda",
+                            compute_type="int8_float16",
+                            download_root=None if is_local else str(asr_cache_dir),
+                            local_files_only=is_local,
+                        )
+                        compute_type = "int8_float16"
+                    except Exception:
+                        model = WhisperModel(
+                            model_ref,
+                            device="cpu",
+                            compute_type="int8",
+                            download_root=None if is_local else str(asr_cache_dir),
+                            local_files_only=is_local,
+                        )
+                        dev, compute_type = "cpu", "int8"
+                else:
+                    raise
+
+            _report("正在从已分离纯干声 AI 识别歌词与时间戳...", 90)
+            seg_iter, info = model.transcribe(
+                str(dry_vocal_path),
+                language=whisper_lang,
+                task="transcribe",
+                beam_size=safe_beam,
+                initial_prompt=prompt,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 450, "speech_pad_ms": 220},
+                word_timestamps=True,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                compression_ratio_threshold=2.2,
+                log_prob_threshold=-1.2,
+            )
+            detected_lang = str(getattr(info, "language", "") or norm_lang)
+            for seg in seg_iter:
+                word_list = []
+                if getattr(seg, "words", None):
+                    for w in seg.words:
+                        w_txt = normalize_chinese_script(str(getattr(w, "word", "") or ""), detected_lang)
+                        word_list.append({
+                            "start": float(getattr(w, "start", seg.start) or 0.0),
+                            "end": float(getattr(w, "end", seg.end) or 0.0),
+                            "word": w_txt,
+                        })
+                seg_txt = normalize_chinese_script(str(getattr(seg, "text", "") or ""), detected_lang)
+                raw_segments.append({
+                    "start": float(getattr(seg, "start", 0.0) or 0.0),
+                    "end": float(getattr(seg, "end", 0.0) or 0.0),
+                    "text": seg_txt,
+                    "words": word_list,
+                })
+
         ktv_lines = build_ktv_lines(
             raw_segments,
             vocal_spans=spans,
@@ -1134,6 +1450,7 @@ def generate_lrc_from_vocal(
                 "lrc_path": None,
                 "line_count": 0,
                 "language": detected_lang,
+                "backend": backend,
                 "enhanced": bool(enhanced_lrc),
                 "device": f"{dev}:{compute_type}",
                 "elapsed_sec": round(time.perf_counter() - t0, 2),
@@ -1152,12 +1469,13 @@ def generate_lrc_from_vocal(
         tmp_lrc.replace(out_lrc_path)
         elapsed = round(time.perf_counter() - t0, 2)
         fmt_label = "增强逐字 LRC" if has_word_tags else "标准 LRC"
-        _report(f"AI 歌词生成完成（{fmt_label}，{len(ktv_lines)} 行，语种={detected_lang}，耗时 {elapsed}s）", 93)
+        _report(f"AI 歌词生成完成（{backend}/{dev}:{compute_type}，{fmt_label}，{len(ktv_lines)} 行，耗时 {elapsed}s）", 93)
         return {
             "status": "generated",
             "reason": "",
             "lrc_path": str(out_lrc_path),
             "line_count": len(ktv_lines),
+            "backend": backend,
             "enhanced": has_word_tags,
             "language": detected_lang,
             "model": model_name,
