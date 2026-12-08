@@ -87,19 +87,27 @@ exit /b 1
 
 :step_verify
 echo.
-echo [2/3] 正在校验 ONNXRuntime GPU Provider 与 faster-whisper 可用性...
-"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import faster_whisper, ctranslate2, onnxruntime as ort; provs = ort.get_available_providers(); print('[自检] faster_whisper OK | ctranslate2 CUDA GPUs:', ctranslate2.get_cuda_device_count(), '| ORT providers:', provs)"
+echo [2/3] 正在校验 ONNXRuntime GPU Provider、CUDA 12 运行库与 faster-whisper 可用性...
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys; sys.path.insert(0, '.'); from compute_agent.lrc_generator import ensure_windows_cuda_dll_dirs; ensure_windows_cuda_dll_dirs(); import torch, faster_whisper, ctranslate2, onnxruntime as ort; provs = ort.get_available_providers(); tc = torch.cuda.is_available(); cg = ctranslate2.get_cuda_device_count(); print(f'[自检] faster_whisper OK | torch CUDA: {tc} ({torch.version.cuda}) | ctranslate2 CUDA GPUs: {cg} | ORT: {provs}'); sys.exit(2 if (tc and cg == 0) else 0)"
+if errorlevel 2 goto :fix_ct2_cuda12
 if errorlevel 1 (
     echo [错误] 依赖导入自检失败，请检查上方报错信息。
     pause
     exit /b 1
 )
+goto :step_download
 
+:fix_ct2_cuda12
+echo [修复] 检测到 PyTorch 有 GPU 但 ctranslate2 未识别 CUDA（缺少 CUDA 12 cuBLAS/cuDNN DLL），正在补充 nvidia-cublas-cu12 / nvidia-cudnn-cu12（不影响现有 torch 与 onnxruntime-gpu）...
+"%PYTHON_EXE%" %PYTHON_FLAGS% -m pip install --prefer-binary -i "%PIP_MIRROR%" nvidia-cublas-cu12 nvidia-cudnn-cu12
+"%PYTHON_EXE%" %PYTHON_FLAGS% -c "import sys; sys.path.insert(0, '.'); from compute_agent.lrc_generator import ensure_windows_cuda_dll_dirs; ensure_windows_cuda_dll_dirs(); import ctranslate2; print('[复检] ctranslate2 CUDA GPUs:', ctranslate2.get_cuda_device_count())"
+
+:step_download
 echo.
-echo [3/3] 正在通过镜像预下载模型 %MODEL_NAME% 至离线目录 assets\asr\%MODEL_NAME% ...
+echo [3/3] 正在从魔搭 ModelScope 国内高速源预下载模型 %MODEL_NAME% 至离线目录 assets\asr\%MODEL_NAME%（支持断点续传）...
 "%PYTHON_EXE%" %PYTHON_FLAGS% -c "import os, pathlib, sys; sys.path.insert(0, '.'); from compute_agent.lrc_generator import download_asr_model_to_dir; p = download_asr_model_to_dir(os.environ['MODEL_NAME'], pathlib.Path('assets/asr') / os.environ['MODEL_NAME']); print('[完成] 离线 ASR 模型已就绪:', p)"
 if errorlevel 1 (
-    echo [错误] 模型下载失败，可尝试更换 HF_ENDPOINT 或手动下载 CTranslate2 模型放入 assets\asr\%MODEL_NAME%。
+    echo [错误] 模型下载失败，请检查网络连接，或直接再次运行本脚本继续断点续传。
     pause
     exit /b 1
 )

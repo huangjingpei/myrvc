@@ -36,6 +36,105 @@ _MODEL_HF_REPO_FALLBACK = {
     "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
 }
 
+# 国内直连魔搭 ModelScope（走阿里云国内 CDN cdn-lfs-cn-1.modelscope.cn，绝不跳转被墙的 huggingface.co / aws.cdn.hf.co）
+_MODELSCOPE_REPOS: Dict[str, Tuple[str, ...]] = {
+    "large-v3-turbo": (
+        "pengzhendong/faster-whisper-large-v3-turbo",
+        "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    ),
+    "turbo": (
+        "pengzhendong/faster-whisper-large-v3-turbo",
+        "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    ),
+    "large-v3": ("Systran/faster-whisper-large-v3",),
+    "medium": ("Systran/faster-whisper-medium",),
+    "small": ("Systran/faster-whisper-small",),
+    "base": ("Systran/faster-whisper-base",),
+    "tiny": ("Systran/faster-whisper-tiny",),
+}
+_ASR_REQUIRED_FILES = {
+    "config.json",
+    "model.bin",
+    "tokenizer.json",
+    "vocabulary.json",
+    "vocabulary.txt",
+    "preprocessor_config.json",
+}
+
+_CUDA_DLL_HANDLES: List[Any] = []
+_CUDA_DLLS_REGISTERED = False
+
+
+def ensure_windows_cuda_dll_dirs() -> List[str]:
+    """
+    Windows 关键修复：ctranslate2 4.x 依赖 CUDA 12（cublas64_12.dll / cudnn*.dll），
+    而 PyTorch / nvidia-cublas-cu12 / nvidia-cudnn-cu12 的 DLL 位于 site-packages 子目录而不在系统 PATH 中。
+    必须在 import ctranslate2 之前注册 DLL 搜索路径并优先导入 torch，否则 ctranslate2.get_cuda_device_count() 会返回 0！
+    """
+    global _CUDA_DLLS_REGISTERED
+    if os.name != "nt" or _CUDA_DLLS_REGISTERED:
+        return []
+    _CUDA_DLLS_REGISTERED = True
+
+    added: List[str] = []
+    seen: set = set()
+    candidates: List[Path] = []
+
+    # 1) 优先导入 torch（自动初始化并加载 torch\lib 里的 cuBLAS / cuDNN）
+    try:
+        import torch  # type: ignore[import-not-found]
+        torch_lib = Path(torch.__file__).resolve().parent / "lib"
+        if torch_lib.is_dir():
+            candidates.append(torch_lib)
+    except Exception:
+        pass
+
+    # 2) 扫描 site-packages 下 nvidia/*/bin 与 onnxruntime/capi
+    import sys as _sys
+    for sp_str in list(_sys.path):
+        if not sp_str:
+            continue
+        sp = Path(sp_str)
+        nv_root = sp / "nvidia"
+        if nv_root.is_dir():
+            try:
+                for child in nv_root.iterdir():
+                    bdir = child / "bin"
+                    if bdir.is_dir():
+                        candidates.append(bdir)
+            except OSError:
+                pass
+        ort_capi = sp / "onnxruntime" / "capi"
+        if ort_capi.is_dir():
+            candidates.append(ort_capi)
+
+    cuda_path = (os.environ.get("CUDA_PATH") or "").strip()
+    if cuda_path:
+        cbin = Path(cuda_path) / "bin"
+        if cbin.is_dir():
+            candidates.append(cbin)
+
+    cur_path = os.environ.get("PATH", "")
+    prepend_entries: List[str] = []
+    for d in candidates:
+        key = str(d.resolve()).lower()
+        if key in seen or not d.is_dir():
+            continue
+        seen.add(key)
+        ds = str(d.resolve())
+        try:
+            if hasattr(os, "add_dll_directory"):
+                _CUDA_DLL_HANDLES.append(os.add_dll_directory(ds))
+        except Exception:
+            pass
+        if ds.lower() not in cur_path.lower():
+            prepend_entries.append(ds)
+        added.append(ds)
+
+    if prepend_entries:
+        os.environ["PATH"] = os.pathsep.join(prepend_entries) + os.pathsep + cur_path
+    return added
+
 
 def select_working_pypi_mirror(package: str = "ctranslate2", timeout_sec: int = 8) -> str:
     """
@@ -60,12 +159,124 @@ def select_working_pypi_mirror(package: str = "ctranslate2", timeout_sec: int = 
     return DEFAULT_PYPI_MIRRORS[0]
 
 
-def download_asr_model_to_dir(model_name: str, output_dir: Path) -> str:
-    """下载 CTranslate2 ASR 模型至离线目录，自动兼容 faster-whisper 1.0.x 不认识 large-v3-turbo 别名。"""
-    from faster_whisper.utils import download_model  # type: ignore[import-not-found]
+def _download_file_resumable(url: str, dest: Path, expected_size: Optional[int] = None, timeout_sec: int = 60) -> None:
+    """纯标准库流式断点续传下载（不依赖 huggingface_hub，支持 HTTP 206 续传与实时进度打印）。"""
+    import urllib.request
 
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and expected_size and dest.stat().st_size == expected_size:
+        print(f"  [跳过] {dest.name} 已完整存在 ({expected_size / (1024 * 1024):.1f} MB)", flush=True)
+        return
+
+    part = dest.with_name(dest.name + ".part")
+    existing = part.stat().st_size if part.is_file() else 0
+    if expected_size and existing > expected_size:
+        part.unlink(missing_ok=True)
+        existing = 0
+
+    headers = {"User-Agent": "VocalGenie-ComputeAgent/1.0"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        status = getattr(resp, "status", 200)
+        if status == 206 and existing > 0:
+            mode = "ab"
+            written = existing
+            cr = resp.headers.get("Content-Range") or ""
+            total = expected_size
+            if "/" in cr:
+                tail = cr.rsplit("/", 1)[-1].strip()
+                if tail.isdigit():
+                    total = int(tail)
+        else:
+            mode = "wb"
+            written = 0
+            cl = resp.headers.get("Content-Length")
+            total = int(cl) if (cl and cl.isdigit()) else expected_size
+
+        t_start = time.monotonic()
+        last_print = t_start
+        start_written = written
+        with part.open(mode) as fh:
+            while True:
+                chunk = resp.read(512 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+                now = time.monotonic()
+                if total and total >= 5 * 1024 * 1024 and (now - last_print) >= 2.0:
+                    pct = min(100.0, written * 100.0 / total)
+                    speed = (written - start_written) / max(0.1, now - t_start) / (1024 * 1024)
+                    print(
+                        f"  [下载] {dest.name}: {written / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({pct:.1f}%, {speed:.1f} MB/s)",
+                        flush=True,
+                    )
+                    last_print = now
+
+    if expected_size and written != expected_size:
+        raise IOError(f"{dest.name} 大小校验不一致: expected={expected_size} actual={written}")
+    if written <= 0:
+        raise IOError(f"{dest.name} 下载结果为空")
+    part.replace(dest)
+    print(f"  [完成] {dest.name} ({written / (1024 * 1024):.2f} MB)", flush=True)
+
+
+def _download_from_modelscope(model_name: str, output_dir: Path) -> Optional[str]:
+    """优先从魔搭 ModelScope 国内 CDN 下载 CTranslate2 模型文件（支持断点续传）。"""
+    import urllib.request
+
+    repos = _MODELSCOPE_REPOS.get(model_name.lower())
+    if not repos:
+        return None
+
+    last_err: Optional[Exception] = None
+    for repo in repos:
+        try:
+            api_url = f"https://modelscope.cn/api/v1/models/{repo}/repo/files?Revision=master"
+            req = urllib.request.Request(api_url, headers={"User-Agent": "VocalGenie-ComputeAgent/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                payload = json.loads(r.read().decode("utf-8"))
+            files = [
+                f for f in (payload.get("Data") or {}).get("Files", [])
+                if f.get("Type") == "blob" and f.get("Path") in _ASR_REQUIRED_FILES
+            ]
+            names = {f["Path"] for f in files}
+            if "model.bin" not in names or "config.json" not in names:
+                continue
+            print(f"[ModelScope 国内高速源] 命中仓库 {repo}，共 {len(files)} 个模型文件...", flush=True)
+            # 先下小配置再下大权重 model.bin
+            files.sort(key=lambda item: int(item.get("Size") or 0))
+            for item in files:
+                fname = str(item["Path"])
+                fsize = int(item.get("Size") or 0) or None
+                dl_url = f"https://modelscope.cn/models/{repo}/resolve/master/{fname}"
+                _download_file_resumable(dl_url, output_dir / fname, expected_size=fsize)
+            if (output_dir / "model.bin").is_file() and (output_dir / "config.json").is_file():
+                return str(output_dir.resolve())
+        except Exception as exc:
+            last_err = exc
+            print(f"[ModelScope 源重试] {repo} 下载异常: {exc}", flush=True)
+    if last_err is not None:
+        print(f"[提示] ModelScope 均失败（{last_err}），自动尝试 HuggingFace 源...", flush=True)
+    return None
+
+
+def download_asr_model_to_dir(model_name: str, output_dir: Path) -> str:
+    """下载 CTranslate2 ASR 模型至离线目录：国内优先走 ModelScope 阿里云 CDN（支持断点续传），失败再回退 HF。"""
     clean_name = (model_name or DEFAULT_ASR_MODEL).strip() or DEFAULT_ASR_MODEL
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. 优先走 ModelScope 国内直连 CDN（规避 hf-mirror 重定向至被墙的 huggingface.co / aws.cdn.hf.co）
+    if os.environ.get("VG_AGENT_USE_MODELSCOPE", "1").strip() != "0":
+        ms_dir = _download_from_modelscope(clean_name, output_dir)
+        if ms_dir:
+            return ms_dir
+
+    # 2. 回退 huggingface_hub / HF_ENDPOINT
+    from faster_whisper.utils import download_model  # type: ignore[import-not-found]
     try:
         return str(download_model(clean_name, output_dir=str(output_dir)))
     except ValueError:
@@ -738,6 +949,7 @@ def check_asr_status(repo_root: Path, model_name: str = DEFAULT_ASR_MODEL) -> Di
 
 
 def _select_device_and_compute(device: str = "auto") -> Tuple[str, str]:
+    ensure_windows_cuda_dll_dirs()
     pref = (device or "auto").strip().lower()
     has_cuda = False
     if pref in ("auto", "cuda"):
@@ -745,13 +957,18 @@ def _select_device_and_compute(device: str = "auto") -> Tuple[str, str]:
             import ctranslate2
             has_cuda = ctranslate2.get_cuda_device_count() > 0
         except Exception:
+            has_cuda = False
+        if not has_cuda:
             try:
                 import torch
-                has_cuda = bool(torch.cuda.is_available())
+                if torch.cuda.is_available():
+                    # 再次检查 ctranslate2（导入 torch 后 CUDA DLL 已加载到进程）
+                    import ctranslate2
+                    has_cuda = ctranslate2.get_cuda_device_count() > 0
             except Exception:
                 has_cuda = False
     if has_cuda and pref != "cpu":
-        # int8_float16 兼顾 A100/RTX/Turing 显存占用（~1.5GB）与 FP16 级精度
+        # float16 / int8_float16 兼顾 A100/RTX/Turing 显存占用（~1.5GB）与高精度
         compute_type = (os.environ.get("VG_AGENT_ASR_COMPUTE_TYPE") or "float16").strip()
         return "cuda", compute_type
     return "cpu", "int8"
@@ -796,6 +1013,7 @@ def generate_lrc_from_vocal(
             "elapsed_sec": 0.0,
         }
 
+    ensure_windows_cuda_dll_dirs()
     try:
         from faster_whisper import WhisperModel  # type: ignore[import-not-found]
     except Exception as exc:
