@@ -1,0 +1,130 @@
+# -*- coding: utf-8 -*-
+"""Unit & API contract tests for Seed-VC Cloud Synthesis Lane in myrvc Compute Agent."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from compute_agent.app import create_app
+from compute_agent.auth import AgentAuthConfig, compute_signature
+from compute_agent.cache_cleaner import CacheCleaner, validate_managed_synth_key
+from compute_agent.seedvc_engine import (
+    apply_studio_vocal_chain,
+    check_seedvc_models_status,
+    select_best_reference_window,
+)
+
+
+def _hmac_headers(secret: str, method: str, path: str, body: bytes = b"", stream: bool = False) -> dict:
+    ts = str(int(time.time()))
+    nonce = f"testnonce_{time.time_ns()}"
+    digest = "STREAM" if stream else hashlib.sha256(body).hexdigest()
+    sig = compute_signature(secret, method, path, ts, nonce, digest)
+    return {
+        "X-VG-Key-Id": "test-key",
+        "X-VG-Timestamp": ts,
+        "X-VG-Nonce": nonce,
+        "X-VG-Signature": sig,
+    }
+
+
+class SeedVcComputeAgentTest(unittest.TestCase):
+    def test_validate_managed_synth_key(self) -> None:
+        self.assertEqual(validate_managed_synth_key("synth_u12_m34_j56"), "synth_u12_m34_j56")
+        with self.assertRaises(ValueError):
+            validate_managed_synth_key("../etc/passwd")
+        with self.assertRaises(ValueError):
+            validate_managed_synth_key("song_m1_j2")
+
+    def test_dsp_reference_selection_and_mastering_chain(self) -> None:
+        sr = 44100
+        # 30s signal: first 10s silent, next 20s active 440Hz + harmonics
+        t = np.arange(sr * 20, dtype=np.float32) / sr
+        active = (0.18 * np.sin(2 * np.pi * 440 * t) + 0.08 * np.sin(2 * np.pi * 1320 * t)).astype(np.float32)
+        full = np.concatenate([np.zeros(sr * 10, dtype=np.float32), active])
+        selected = select_best_reference_window(full, sr=sr, window_sec=10.0)
+        self.assertEqual(len(selected), sr * 10)
+        self.assertGreater(float(np.sqrt(np.mean(selected ** 2))), 0.08)
+
+        # Studio mastering chain preserves exact 48kHz stereo frame length and has no NaN/Inf
+        t48 = np.arange(48000 * 2, dtype=np.float32) / 48000.0
+        vocal = (0.15 * np.sin(2 * np.pi * 330 * t48)).astype(np.float32)
+        out = apply_studio_vocal_chain(vocal, vocal, sr=48000, reverb_wet=0.10)
+        self.assertEqual(out.shape, (48000 * 2, 2))
+        self.assertTrue(np.all(np.isfinite(out)))
+        self.assertLessEqual(float(np.max(np.abs(out))), 0.99)
+
+    def test_cache_cleaner_synth_jobs(self) -> None:
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            job_dir = root / "synth_jobs" / "synth_u1_m2_j3"
+            job_dir.mkdir(parents=True)
+            (job_dir / "baked_vocal.mp3").write_bytes(b"x" * 4096)
+
+            cleaner = CacheCleaner(root)
+            stats = cleaner.get_disk_and_cache_stats()
+            self.assertEqual(stats["breakdown"]["synth_bytes"], 4096)
+            self.assertEqual(len(stats["managed_synth_jobs"]), 1)
+
+            # Active synth job cannot be deleted
+            with self.assertRaises(RuntimeError):
+                cleaner.cleanup_synth_job("synth_u1_m2_j3", active_synth_keys={"synth_u1_m2_j3"})
+
+            # Idle synth job cleans cleanly
+            res = cleaner.cleanup_synth_job("synth_u1_m2_j3")
+            self.assertGreaterEqual(res["freed_bytes"], 4096)
+            self.assertFalse(job_dir.exists())
+
+    def test_health_and_synth_api_validation(self) -> None:
+        with TemporaryDirectory() as td:
+            import os
+            prev_min_free = os.environ.get("VG_AGENT_MIN_FREE_GB")
+            os.environ["VG_AGENT_MIN_FREE_GB"] = "0"
+            try:
+                root = Path(td)
+                secret = "super-secret-seedvc-test-key"
+                app = create_app(
+                    repo_root=root,
+                    auth_config=AgentAuthConfig(key_id="test-key", api_secret=secret),
+                    default_enable_webui=False,
+                )
+                client = TestClient(app)
+
+                # Health exposes seedvc_ready & synth_status
+                h_headers = _hmac_headers(secret, "GET", "/api/v1/health")
+                r = client.get("/api/v1/health", headers=h_headers)
+                self.assertEqual(r.status_code, 200)
+                body = r.json()
+                self.assertIn("synth_status", body)
+                self.assertIn("seedvc_ready", body)
+                self.assertEqual(body["synth_status"], "IDLE")
+                self.assertFalse(body["seedvc_ready"])
+
+                # Reject path traversal zip entry
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                    zf.writestr("../evil.mp3", b"bad")
+                spec = {"job_key": "synth_u1_m2_j3", "user_id": 1, "master_song_id": 2, "voice_model_id": 3}
+                headers = _hmac_headers(secret, "POST", "/api/v1/synth/jobs", stream=True)
+                headers["X-VG-Job-Spec"] = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+                r2 = client.post("/api/v1/synth/jobs", headers=headers, content=buf.getvalue())
+                self.assertEqual(r2.status_code, 400)
+            finally:
+                if prev_min_free is None:
+                    os.environ.pop("VG_AGENT_MIN_FREE_GB", None)
+                else:
+                    os.environ["VG_AGENT_MIN_FREE_GB"] = prev_min_free
+
+
+if __name__ == "__main__":
+    unittest.main()

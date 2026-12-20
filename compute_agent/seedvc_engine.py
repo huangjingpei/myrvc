@@ -1,0 +1,833 @@
+# -*- coding: utf-8 -*-
+"""
+VocalGenie · Seed-VC 44.1kHz Singing DiT + BigVGAN v2 专业级离线歌声合成引擎
+==========================================================================
+完整离线链路（独立子进程运行，单首完结后 100% 释放显存）：
+  1. 用户参考干声自动清洗（选最优歌唱片段 + 可选 Mel-Band-RoFormer 去混响 + 去吸气 + EQ + 响度归一）
+  2. 原唱纯干声 Whisper-small 语义提取（支持 3~10 分钟整曲 30s/5s 滑窗拼接）
+  3. RMVPE 音高提取 + 频谱校验防沙哑高音假掉零修复（repair_raspy_vowel_f0_dropouts）
+  4. Seed-VC 44.1kHz Singing DiT 流匹配生成 + BigVGAN v2 声码器（支持 Zero-shot 或 P2 微调权重）
+  5. 录音棚级离线母带人声链（85Hz HPF / 260Hz 去浑浊 / 3.2kHz 清晰度 / 9.5kHz 空气感 / 柔和压限 / 立体声 Plate 混响 / 软限幅）
+  6. 导出 48kHz 立体声 320kbps MP3（baked_vocal.mp3）严格对齐 VocalGenie CLOUD_BAKED 双轨引擎。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import types
+import warnings
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+# Lightweight stub so descript-audio-codec / audiotools never requires tensorboard at inference time
+if "torch.utils.tensorboard" not in sys.modules:
+    _tb = types.ModuleType("torch.utils.tensorboard")
+
+    class _DummySummaryWriter:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+    _tb.SummaryWriter = _DummySummaryWriter  # type: ignore[attr-defined]
+    sys.modules["torch.utils.tensorboard"] = _tb
+
+
+REQUIRED_SEEDVC_FILES = {
+    "dit_ckpt": "dit/DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth",
+    "dit_cfg": "dit/config_dit_mel_seed_uvit_whisper_base_f0_44k.yml",
+    "bigvgan_ckpt": "bigvgan/bigvgan_generator.pt",
+    "bigvgan_cfg": "bigvgan/config.json",
+    "whisper_weights": "whisper-small/model.safetensors",
+    "whisper_cfg": "whisper-small/config.json",
+    "whisper_preproc": "whisper-small/preprocessor_config.json",
+    "campplus": "campplus/campplus_cn_common.bin",
+}
+
+
+def resolve_seedvc_repo_dir(repo_root: Path) -> Optional[Path]:
+    """定位 Seed-VC 源码目录：优先环境变量 VG_SEEDVC_REPO_DIR，其次 myrvc/third_party/seed-vc。"""
+    env_dir = (os.environ.get("VG_SEEDVC_REPO_DIR") or "").strip()
+    candidates: List[Path] = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    root = Path(repo_root).resolve()
+    candidates.extend([
+        root / "third_party" / "seed-vc",
+        root / "seed-vc",
+        root.parent / "seedvc_poc" / "seed-vc",
+    ])
+    for cand in candidates:
+        if (cand / "modules" / "commons.py").is_file() and (cand / "modules" / "bigvgan" / "bigvgan.py").is_file():
+            return cand.resolve()
+    return None
+
+
+def resolve_seedvc_models_dir(repo_root: Path) -> Path:
+    """定位 Seed-VC 模型资产目录：优先环境变量 VG_SEEDVC_MODELS_DIR，其次 myrvc/assets/seedvc。"""
+    env_dir = (os.environ.get("VG_SEEDVC_MODELS_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).resolve()
+    root = Path(repo_root).resolve()
+    default_dir = root / "assets" / "seedvc"
+    if default_dir.is_dir():
+        return default_dir.resolve()
+    fallback = root.parent / "seedvc_poc" / "models"
+    if fallback.is_dir():
+        return fallback.resolve()
+    return default_dir.resolve()
+
+
+def resolve_rmvpe_path(repo_root: Path, models_dir: Path) -> Optional[Path]:
+    """复用算力机已有的 assets/rmvpe/rmvpe.pt 或 assets/seedvc/rmvpe/rmvpe.pt。"""
+    root = Path(repo_root).resolve()
+    for cand in (
+        models_dir / "rmvpe" / "rmvpe.pt",
+        root / "assets" / "rmvpe" / "rmvpe.pt",
+        root / "assets" / "rmvpe.pt",
+    ):
+        if cand.is_file() and cand.stat().st_size > 1_000_000:
+            return cand.resolve()
+    return None
+
+
+def check_seedvc_models_status(repo_root: Path) -> Dict[str, Any]:
+    """供 /api/v1/health 与调度器实时检测 Seed-VC 代码仓与 5 组模型资产是否就绪。"""
+    root = Path(repo_root).resolve()
+    repo_dir = resolve_seedvc_repo_dir(root)
+    models_dir = resolve_seedvc_models_dir(root)
+    missing: List[str] = []
+
+    if repo_dir is None:
+        missing.append("third_party/seed-vc (Plachtaa/seed-vc)")
+
+    for key, rel in REQUIRED_SEEDVC_FILES.items():
+        p = models_dir / rel
+        if not p.is_file() or p.stat().st_size < 16:
+            missing.append(f"assets/seedvc/{rel}")
+
+    rmvpe = resolve_rmvpe_path(root, models_dir)
+    if rmvpe is None:
+        missing.append("assets/rmvpe/rmvpe.pt")
+
+    deps_ok = True
+    missing_deps: List[str] = []
+    for mod_name in ("torch", "torchaudio", "librosa", "transformers", "einops", "munch", "soundfile", "scipy", "yaml"):
+        try:
+            __import__(mod_name)
+        except Exception:
+            deps_ok = False
+            missing_deps.append(mod_name)
+
+    return {
+        "ready": bool(len(missing) == 0 and deps_ok),
+        "repo_ready": repo_dir is not None,
+        "repo_dir": str(repo_dir) if repo_dir else "",
+        "models_dir": str(models_dir),
+        "rmvpe_path": str(rmvpe) if rmvpe else "",
+        "deps_ready": deps_ok,
+        "missing_deps": missing_deps,
+        "missing": missing,
+    }
+
+
+def _emit_stage(progress_cb: Optional[Callable[[str, int, str], None]], stage: str, pct: int, msg: str) -> None:
+    if progress_cb is not None:
+        progress_cb(stage, pct, msg)
+
+
+def _find_ffmpeg(repo_root: Path) -> str:
+    for cand in (
+        Path(repo_root) / "ffmpeg.exe",
+        Path(repo_root) / "ffmpeg",
+        Path(shutil.which("ffmpeg") or ""),
+    ):
+        if cand and str(cand) and cand.is_file():
+            return str(cand)
+    return "ffmpeg"
+
+
+def _load_audio_mono(path: Path, target_sr: int, repo_root: Path) -> np.ndarray:
+    """健壮加载任意格式音频（wav/mp3/m4a/flac）为单声道 float32 numpy 数组。"""
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    try:
+        data, sr = sf.read(str(path), dtype="float32", always_2d=False)
+        if data.ndim == 2:
+            data = data.mean(axis=1)
+        data = np.asarray(data, dtype=np.float32)
+        if sr != target_sr:
+            g = int(np.gcd(int(sr), int(target_sr)))
+            data = resample_poly(data, int(target_sr) // g, int(sr) // g).astype(np.float32)
+        return data
+    except Exception:
+        # Fallback to ffmpeg pipe for m4a/aac/mp3 variants soundfile cannot decode directly
+        ff = _find_ffmpeg(repo_root)
+        cmd = [
+            ff, "-v", "error", "-i", str(path),
+            "-ac", "1", "-ar", str(target_sr), "-f", "f32le", "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, check=True)
+        return np.frombuffer(res.stdout, dtype=np.float32).copy()
+
+
+def _peaking_eq(x: np.ndarray, sr: int, f0: float, gain_db: float, Q: float) -> np.ndarray:
+    from scipy.signal import sosfiltfilt
+
+    A = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2.0 * Q)
+    b0 = 1.0 + alpha * A
+    b1 = -2.0 * np.cos(w0)
+    b2 = 1.0 - alpha * A
+    a0 = 1.0 + alpha / A
+    a1 = -2.0 * np.cos(w0)
+    a2 = 1.0 - alpha / A
+    sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return sosfiltfilt(sos, x.astype(np.float64)).astype(np.float32)
+
+
+def _high_shelf_eq(x: np.ndarray, sr: int, f0: float, gain_db: float, S: float = 0.7) -> np.ndarray:
+    from scipy.signal import sosfiltfilt
+
+    A = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * f0 / sr
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / 2.0 * np.sqrt((A + 1.0 / A) * (1.0 / S - 1.0) + 2.0)
+    sq = 2.0 * np.sqrt(A) * alpha
+    b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + sq)
+    b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0)
+    b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - sq)
+    a0 = (A + 1.0) - (A - 1.0) * cos_w0 + sq
+    a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0)
+    a2 = (A + 1.0) - (A - 1.0) * cos_w0 - sq
+    sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return sosfiltfilt(sos, x.astype(np.float64)).astype(np.float32)
+
+
+def _soft_compressor(
+    x: np.ndarray,
+    sr: int,
+    thresh_db: float = -18.0,
+    ratio: float = 2.6,
+    makeup_db: float = 1.8,
+) -> np.ndarray:
+    hop = max(1, sr // 100)  # 10ms
+    n_fr = max(1, len(x) // hop)
+    trimmed = x[: n_fr * hop].reshape(n_fr, hop)
+    rms = np.sqrt(np.mean(trimmed ** 2, axis=1)).astype(np.float32)
+    db = 20.0 * np.log10(np.maximum(rms, 1e-6))
+    over = np.maximum(0.0, db - thresh_db)
+    gr_db = -over * (1.0 - 1.0 / ratio)
+    smooth_gr = np.zeros_like(gr_db)
+    cur = 0.0
+    for i, g in enumerate(gr_db):
+        alpha = 0.55 if g < cur else 0.12
+        cur = (1.0 - alpha) * cur + alpha * float(g)
+        smooth_gr[i] = cur
+    gains = (10.0 ** ((smooth_gr + makeup_db) / 20.0)).astype(np.float32)
+    g_full = np.interp(
+        np.arange(len(x), dtype=np.float32),
+        np.arange(n_fr, dtype=np.float32) * hop + hop * 0.5,
+        gains,
+    )
+    return (x * g_full).astype(np.float32)
+
+
+def _studio_plate_reverb(
+    mono: np.ndarray,
+    sr: int,
+    wet: float = 0.10,
+    decay_sec: float = 1.10,
+    predelay_ms: float = 22.0,
+) -> np.ndarray:
+    """干净的录音棚短板式立体声混响（带通 320Hz..5.2kHz 仅作用于湿声，不糊吐字）。"""
+    if wet <= 1e-4:
+        return np.stack([mono, mono], axis=-1).astype(np.float32)
+    from scipy.signal import butter, fftconvolve, sosfiltfilt
+
+    rng = np.random.default_rng(42)
+    ir_len = int(sr * decay_sec)
+    t = np.arange(ir_len, dtype=np.float32) / float(sr)
+    env = np.exp(-6.9 * t / decay_sec)
+    onset = np.minimum(1.0, t / 0.015)
+    ir_l = rng.standard_normal(ir_len).astype(np.float32) * env * onset
+    ir_r = rng.standard_normal(ir_len).astype(np.float32) * env * onset
+
+    sos_bp = butter(2, [320.0, 5200.0], btype="bandpass", fs=sr, output="sos")
+    ir_l = sosfiltfilt(sos_bp, ir_l.astype(np.float64)).astype(np.float32)
+    ir_r = sosfiltfilt(sos_bp, ir_r.astype(np.float64)).astype(np.float32)
+    ir_l /= float(np.sqrt(np.sum(ir_l ** 2))) + 1e-9
+    ir_r /= float(np.sqrt(np.sum(ir_r ** 2))) + 1e-9
+
+    pd = int(sr * predelay_ms / 1000.0)
+    wet_l = fftconvolve(mono, ir_l, mode="full")[: len(mono)]
+    wet_r = fftconvolve(mono, ir_r, mode="full")[: len(mono)]
+    if pd > 0 and pd < len(mono):
+        wet_l = np.concatenate([np.zeros(pd, dtype=np.float32), wet_l[:-pd]])
+        wet_r = np.concatenate([np.zeros(pd, dtype=np.float32), wet_r[:-pd]])
+
+    out_l = mono + float(wet) * wet_l
+    out_r = mono + float(wet) * wet_r
+    return np.stack([out_l, out_r], axis=-1).astype(np.float32)
+
+
+def _soft_limit(arr: np.ndarray, knee: float = 0.86, ceil: float = 0.92) -> np.ndarray:
+    a = np.abs(arr)
+    over = a > knee
+    out = arr.copy()
+    if np.any(over):
+        excess = (a[over] - knee) / (ceil - knee)
+        limited = knee + (ceil - knee) * np.tanh(excess)
+        out[over] = np.sign(arr[over]) * limited
+    return np.clip(out, -0.98, 0.98).astype(np.float32)
+
+
+def _crossfade(chunk1: np.ndarray, chunk2: np.ndarray, overlap: int) -> np.ndarray:
+    fade_out = np.cos(np.linspace(0, np.pi / 2, overlap)) ** 2
+    fade_in = np.cos(np.linspace(0, np.pi / 2, overlap))[::-1] ** 2
+    if len(chunk2) < overlap:
+        chunk2 = chunk2.copy()
+        chunk2[: len(chunk2)] = (
+            chunk2[: len(chunk2)] * fade_in[: len(chunk2)]
+            + (chunk1[-overlap:] * fade_out)[: len(chunk2)]
+        )
+    else:
+        chunk2 = chunk2.copy()
+        chunk2[:overlap] = chunk2[:overlap] * fade_in + chunk1[-overlap:] * fade_out
+    return chunk2
+
+
+def select_best_reference_window(audio_44k: np.ndarray, sr: int = 44100, window_sec: float = 20.0) -> np.ndarray:
+    """
+    从用户 5~20 分钟原始干声中自动挑选语音最饱满、最连贯、无削波的 20s 窗口，
+    供后续去静音/去混响后截取出最佳 14~16s Seed-VC 参考声纹。
+    """
+    win_len = int(sr * window_sec)
+    if len(audio_44k) <= win_len:
+        return audio_44k.astype(np.float32)
+
+    hop = int(sr * 2.0)  # 2 秒步进扫描
+    best_score = -1e9
+    best_start = 0
+    for start in range(0, len(audio_44k) - win_len + 1, hop):
+        seg = audio_44k[start : start + win_len]
+        peak = float(np.max(np.abs(seg)))
+        if peak < 0.015:
+            continue
+        # 100ms 帧能量分布：高有效语音占比 + 中等偏上清晰响度 + 惩罚削波
+        fr_len = sr // 10
+        n_fr = len(seg) // fr_len
+        fr_rms = np.sqrt(np.mean(seg[: n_fr * fr_len].reshape(n_fr, fr_len) ** 2, axis=1))
+        active_ratio = float(np.mean(fr_rms > 0.018))
+        med_rms = float(np.median(fr_rms[fr_rms > 0.018])) if active_ratio > 0.1 else 0.0
+        clip_ratio = float(np.mean(np.abs(seg) > 0.97))
+        # 额外奖励 600-3500Hz 人声中频能量占比，优先选吐字清晰不发闷的段落
+        spec = np.abs(np.fft.rfft(seg[::2] * np.hanning(len(seg[::2])))) ** 2
+        freqs = np.fft.rfftfreq(len(seg[::2]), 2.0 / sr)
+        total_e = float(np.sum(spec)) + 1e-12
+        mid_ratio = float(np.sum(spec[(freqs >= 600.0) & (freqs <= 3500.0)])) / total_e
+        score = active_ratio * 2.2 + min(med_rms * 4.0, 1.0) + mid_ratio * 1.8 - clip_ratio * 10.0
+        if score > best_score:
+            best_score = score
+            best_start = start
+
+    return audio_44k[best_start : best_start + win_len].astype(np.float32)
+
+
+def prepare_clean_user_reference(
+    ref_audio_path: Path,
+    out_wav_path: Path,
+    repo_root: Path,
+    auto_clean_ref: bool = True,
+    target_sec: float = 14.5,
+    sr: int = 44100,
+) -> Dict[str, Any]:
+    """
+    自动清洗用户干声：
+      1) 自动优选最清晰、有效语音密度最高的 20s 片段；
+      2) 若算力机已安装 Mel-Band-RoFormer 去混响权重，先做一次温和去房间混响；
+      3) 85Hz 高通 + -2.5dB@240Hz 去近讲轰鸣 + +2.5dB@3.5kHz 清晰度 + +1.5dB@9kHz 空气感；
+      4) librosa.effects.split(top_db=28) 去除长呼吸与环境底噪间隙，平缓淡入淡出拼接至 14~15s；
+      5) 归一化至 -17.5 dBFS RMS（峰值不超 -1.5 dBFS）。
+    """
+    import librosa
+    import soundfile as sf
+    from scipy.signal import butter, sosfiltfilt
+
+    raw = _load_audio_mono(ref_audio_path, sr, repo_root)
+    raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    seg = select_best_reference_window(raw, sr=sr, window_sec=22.0)
+
+    dereverb_applied = False
+    if auto_clean_ref:
+        try:
+            from compute_agent.roformer_separator import check_roformer_models_status, run_single_roformer_dereverb
+
+            rf_status = check_roformer_models_status(repo_root)
+            if rf_status.get("files_ready"):
+                seg = run_single_roformer_dereverb(seg, sr=sr, repo_root=repo_root, mode="less_aggressive")
+                dereverb_applied = True
+        except Exception:
+            # RoFormer dereverb helper is optional; EQ + silence trim still gives clean studio ref
+            dereverb_applied = False
+
+        sos_hp = butter(4, 85.0, btype="highpass", fs=sr, output="sos")
+        seg = sosfiltfilt(sos_hp, seg.astype(np.float64)).astype(np.float32)
+        seg = _peaking_eq(seg, sr, 240.0, -2.5, 1.0)
+        seg = _peaking_eq(seg, sr, 3500.0, +2.5, 0.9)
+        seg = _high_shelf_eq(seg, sr, 9000.0, +1.5, 0.7)
+
+    # Strip long silence / breath gaps while preserving crisp 15ms fades
+    intervals = librosa.effects.split(seg, top_db=28, frame_length=2048, hop_length=512)
+    pieces: List[np.ndarray] = []
+    fade = int(sr * 0.015)
+    pad = int(sr * 0.06)
+    max_samples = int(sr * target_sec)
+    total = 0
+    for st, ed in intervals:
+        s0 = max(0, int(st) - pad)
+        e0 = min(len(seg), int(ed) + pad)
+        if e0 - s0 < int(sr * 0.18):
+            continue
+        chunk = seg[s0:e0].copy()
+        if len(chunk) > 2 * fade:
+            chunk[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            chunk[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        pieces.append(chunk)
+        total += len(chunk)
+        if total >= max_samples:
+            break
+
+    clean = np.concatenate(pieces) if pieces else seg
+    if len(clean) > max_samples:
+        clean = clean[:max_samples]
+    elif len(clean) < int(sr * 3.0):
+        clean = seg[: min(len(seg), max_samples)]
+
+    # Normalize to -17.5 dBFS RMS with -1.5 dBFS peak ceiling
+    rms = float(np.sqrt(np.mean(clean ** 2))) + 1e-8
+    target_rms = 10.0 ** (-17.5 / 20.0)
+    clean = clean * (target_rms / rms)
+    peak = float(np.max(np.abs(clean))) + 1e-8
+    max_peak = 10.0 ** (-1.5 / 20.0)
+    if peak > max_peak:
+        clean = clean * (max_peak / peak)
+
+    out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_wav_path), clean.astype(np.float32), sr, subtype="PCM_16")
+    final_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(clean ** 2))) + 1e-9)
+    return {
+        "duration_sec": round(len(clean) / float(sr), 2),
+        "rms_db": round(final_rms_db, 2),
+        "dereverb_applied": dereverb_applied,
+        "auto_clean_ref": bool(auto_clean_ref),
+    }
+
+
+def apply_studio_vocal_chain(
+    vocal_48k_mono: np.ndarray,
+    src_dry_48k_mono: np.ndarray,
+    sr: int = 48000,
+    reverb_wet: float = 0.10,
+) -> np.ndarray:
+    """
+    录音棚级离线母带人声链，输出 48kHz 立体声 float32（直接作为 CLOUD_BAKED 的 baked_vocal 轨，
+    客户端播放时与母带 accomp 轨实时叠加混合，完整保留音量调节、切原唱/自己唱与直播功能）。
+    """
+    from scipy.signal import butter, sosfiltfilt
+
+    n = min(len(vocal_48k_mono), len(src_dry_48k_mono))
+    if n <= 0:
+        return np.zeros((sr, 2), dtype=np.float32)
+
+    v = vocal_48k_mono[:n].astype(np.float32)
+    ref = src_dry_48k_mono[:n].astype(np.float32)
+
+    # 1. Reference-envelope silence gate (eliminates inter-phrase diffusion floor noise)
+    hop = sr // 100
+    n_fr = max(1, n // hop)
+    ref_rms = np.sqrt(np.mean(ref[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
+    gate = np.clip((ref_rms - 0.0025) / (0.011 - 0.0025), 0.0, 1.0)
+    g_sm = np.zeros_like(gate)
+    cur = 0.0
+    for i, val in enumerate(gate):
+        cur = max(float(val), cur * 0.89)
+        g_sm[i] = cur
+    g_full = np.interp(
+        np.arange(n, dtype=np.float32),
+        np.arange(n_fr, dtype=np.float32) * hop + hop * 0.5,
+        g_sm,
+    )
+    v = (v * g_full).astype(np.float32)
+
+    # 2. Studio EQ: 85Hz HPF + -2dB@260Hz de-mud + +2.2dB@3.2kHz presence + +1.8dB@9.5kHz air
+    sos_hp = butter(4, 85.0, btype="highpass", fs=sr, output="sos")
+    v = sosfiltfilt(sos_hp, v.astype(np.float64)).astype(np.float32)
+    v = _peaking_eq(v, sr, 260.0, -2.0, 1.1)
+    v = _peaking_eq(v, sr, 3200.0, +2.2, 0.85)
+    v = _high_shelf_eq(v, sr, 9500.0, +1.8, 0.7)
+
+    # 3. Gentle vocal compression
+    v = _soft_compressor(v, sr, thresh_db=-18.0, ratio=2.6, makeup_db=1.8)
+
+    # 4. Match active vocal RMS to source dry vocal RMS (+0.5 dB vocal-forward clarity)
+    act_mask = ref_rms >= 0.035
+    if int(np.count_nonzero(act_mask)) > 20:
+        v_rms_fr = np.sqrt(np.mean(v[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
+        target_rms = float(np.median(ref_rms[act_mask])) * (10.0 ** (0.5 / 20.0))
+        cur_rms = float(np.median(v_rms_fr[act_mask])) + 1e-6
+        v = v * float(np.clip(target_rms / cur_rms, 0.4, 2.8))
+
+    # 5. Subtle stereo Plate reverb & transparent soft limiter
+    v_stereo = _studio_plate_reverb(v, sr, wet=max(0.0, min(0.25, float(reverb_wet))), decay_sec=1.10, predelay_ms=22.0)
+
+    # Pad back to exact source length if truncated by rounding
+    if len(v_stereo) < len(src_dry_48k_mono):
+        pad_len = len(src_dry_48k_mono) - len(v_stereo)
+        v_stereo = np.vstack([v_stereo, np.zeros((pad_len, 2), dtype=np.float32)])
+    return _soft_limit(v_stereo)
+
+
+def run_seedvc_synthesis(
+    dry_vocal_path: Path,
+    ref_vocal_path: Path,
+    out_dir: Path,
+    repo_root: Path,
+    config: Optional[Dict[str, Any]] = None,
+    ft_checkpoint_path: Optional[Path] = None,
+    progress_cb: Optional[Callable[[str, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    执行完整 Seed-VC 离线合成任务并产出 baked_vocal.mp3 + clean_ref.wav + meta.json。
+    """
+    warnings.filterwarnings("ignore")
+    t_start = time.perf_counter()
+    cfg = dict(config or {})
+    root = Path(repo_root).resolve()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    status = check_seedvc_models_status(root)
+    if not status["ready"]:
+        raise RuntimeError(
+            "Seed-VC 模型或依赖未就绪，缺失项: "
+            + ", ".join(status["missing"] + status["missing_deps"])
+        )
+
+    repo_dir = Path(status["repo_dir"])
+    models_dir = Path(status["models_dir"])
+    rmvpe_path = Path(status["rmvpe_path"])
+
+    if str(repo_dir) not in sys.path:
+        sys.path.insert(0, str(repo_dir))
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    diffusion_steps = max(15, min(60, int(cfg.get("seedvcDiffusionSteps", cfg.get("diffusion_steps", 35)))))
+    cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.7)))))
+    semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
+    auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
+    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.10)))))
+    bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
+
+    # 1. Clean user reference vocal
+    _emit_stage(progress_cb, "CLEANING_REF", 8, "正在自动优选并清洗用户参考干声（去混响/去吸气/EQ）...")
+    clean_ref_path = out_dir / "clean_ref.wav"
+    ref_stats = prepare_clean_user_reference(
+        ref_audio_path=Path(ref_vocal_path),
+        out_wav_path=clean_ref_path,
+        repo_root=root,
+        auto_clean_ref=auto_clean_ref,
+        target_sec=14.5,
+        sr=44100,
+    )
+
+    # 2. Load Seed-VC 44.1kHz Singing DiT + BigVGAN v2 + Whisper-small + CAMPPlus + RMVPE
+    _emit_stage(progress_cb, "SYNTHESIZING", 16, "正在加载 Seed-VC 44.1kHz Singing DiT 与 BigVGAN v2 模型...")
+    import soundfile as sf
+    import torch
+    import torchaudio
+    import yaml
+    from scipy.signal import filtfilt, resample_poly
+    from transformers import AutoFeatureExtractor, WhisperModel
+
+    from compute_agent.vgfeat_extractor import (
+        DEFAULT_HP_A,
+        DEFAULT_HP_B,
+        DEFAULT_HP_PADLEN,
+        repair_raspy_vowel_f0_dropouts,
+    )
+    from modules.audio import mel_spectrogram
+    from modules.bigvgan import bigvgan
+    from modules.campplus.DTDNN import CAMPPlus
+    from modules.commons import build_model, load_checkpoint, recursive_munch
+    from modules.rmvpe import RMVPE
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_half = device.type == "cuda"
+
+    dit_cfg_path = models_dir / REQUIRED_SEEDVC_FILES["dit_cfg"]
+    dit_ckpt_path = (
+        Path(ft_checkpoint_path).resolve()
+        if ft_checkpoint_path and Path(ft_checkpoint_path).is_file()
+        else (models_dir / REQUIRED_SEEDVC_FILES["dit_ckpt"])
+    )
+    model_mode = "finetuned" if (ft_checkpoint_path and Path(ft_checkpoint_path).is_file()) else "zero_shot"
+
+    with dit_cfg_path.open("r", encoding="utf-8") as f:
+        dit_cfg = yaml.safe_load(f)
+    model_params = recursive_munch(dit_cfg["model_params"])
+    model_params.dit_type = "DiT"
+    model = build_model(model_params, stage="DiT")
+    sr = int(dit_cfg["preprocess_params"]["sr"])  # 44100
+    hop_length = int(dit_cfg["preprocess_params"]["spect_params"]["hop_length"])  # 512
+
+    model, _, _, _ = load_checkpoint(
+        model, None, str(dit_ckpt_path), load_only_params=True, ignore_modules=[], is_distributed=False
+    )
+    for k in model:
+        model[k].eval().to(device)
+    model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+
+    campplus = CAMPPlus(feat_dim=80, embedding_size=192)
+    campplus.load_state_dict(torch.load(str(models_dir / REQUIRED_SEEDVC_FILES["campplus"]), map_location="cpu"))
+    campplus.eval().to(device)
+
+    bigvgan_model = bigvgan.BigVGAN.from_pretrained(
+        str(models_dir / "bigvgan"), use_cuda_kernel=False, local_files_only=True
+    )
+    bigvgan_model.remove_weight_norm()
+    bigvgan_model = bigvgan_model.eval().to(device)
+
+    whisper_dir = str(models_dir / "whisper-small")
+    whisper_dtype = torch.float16 if use_half else torch.float32
+    whisper_model = WhisperModel.from_pretrained(
+        whisper_dir, torch_dtype=whisper_dtype, local_files_only=True
+    ).to(device)
+    del whisper_model.decoder
+    whisper_fe = AutoFeatureExtractor.from_pretrained(whisper_dir, local_files_only=True)
+
+    f0_extractor = RMVPE(str(rmvpe_path), is_half=False, device=device)
+
+    mel_fn_args = {
+        "n_fft": dit_cfg["preprocess_params"]["spect_params"]["n_fft"],
+        "win_size": dit_cfg["preprocess_params"]["spect_params"]["win_length"],
+        "hop_size": hop_length,
+        "num_mels": dit_cfg["preprocess_params"]["spect_params"]["n_mels"],
+        "sampling_rate": sr,
+        "fmin": dit_cfg["preprocess_params"]["spect_params"].get("fmin", 0),
+        "fmax": None if dit_cfg["preprocess_params"]["spect_params"].get("fmax", "None") == "None" else 8000,
+        "center": False,
+    }
+
+    @torch.no_grad()
+    def semantic_fn(waves_16k: torch.Tensor) -> torch.Tensor:
+        ori_inputs = whisper_fe(
+            [waves_16k.squeeze(0).cpu().numpy()], return_tensors="pt", return_attention_mask=True
+        )
+        ori_feat = whisper_model._mask_input_features(
+            ori_inputs.input_features, attention_mask=ori_inputs.attention_mask
+        ).to(device)
+        out = whisper_model.encoder(
+            ori_feat.to(whisper_model.encoder.dtype),
+            head_mask=None,
+            output_attentions=False,
+            output_hidden_states=False,
+            return_dict=True,
+        )
+        return out.last_hidden_state.to(torch.float32)[:, : waves_16k.size(-1) // 320 + 1]
+
+    # 3. Load source dry vocal (keep exact 48kHz copy for mastering & exact duration alignment)
+    _emit_stage(progress_cb, "SYNTHESIZING", 25, "正在提取原唱 Whisper 语义与 RMVPE 抗沙哑防掉零音高...")
+    src_48k = _load_audio_mono(Path(dry_vocal_path), 48000, root)
+    g_down = int(np.gcd(48000, sr))
+    src_44k = resample_poly(src_48k, sr // g_down, 48000 // g_down).astype(np.float32)
+    ref_44k, _ = sf.read(str(clean_ref_path), dtype="float32")
+    if ref_44k.ndim == 2:
+        ref_44k = ref_44k.mean(axis=1)
+
+    with torch.no_grad():
+        source_t = torch.from_numpy(src_44k).unsqueeze(0).float().to(device)
+        ref_t = torch.from_numpy(ref_44k[: sr * 25]).unsqueeze(0).float().to(device)
+
+        src_16k = torchaudio.functional.resample(source_t, sr, 16000)
+        ref_16k = torchaudio.functional.resample(ref_t, sr, 16000)
+
+        # Full-song Whisper semantic extraction (30s chunks with 5s overlap, matching official Seed-VC)
+        if src_16k.size(-1) <= 16000 * 30:
+            S_alt = semantic_fn(src_16k)
+        else:
+            overlapping_time = 5
+            s_alt_list = []
+            buf = None
+            traversed = 0
+            while traversed < src_16k.size(-1):
+                if buf is None:
+                    chunk = src_16k[:, traversed : traversed + 16000 * 30]
+                else:
+                    chunk = torch.cat(
+                        [buf, src_16k[:, traversed : traversed + 16000 * (30 - overlapping_time)]],
+                        dim=-1,
+                    )
+                s_part = semantic_fn(chunk)
+                if traversed == 0:
+                    s_alt_list.append(s_part)
+                else:
+                    s_alt_list.append(s_part[:, 50 * overlapping_time :])
+                buf = chunk[:, -16000 * overlapping_time :]
+                traversed += 30 * 16000 if traversed == 0 else chunk.size(-1) - 16000 * overlapping_time
+            S_alt = torch.cat(s_alt_list, dim=1)
+
+        S_ori = semantic_fn(ref_16k)
+        mel = mel_spectrogram(source_t, **mel_fn_args)
+        mel2 = mel_spectrogram(ref_t, **mel_fn_args)
+        target_lengths = torch.LongTensor([mel.size(2)]).to(device)
+        target2_lengths = torch.LongTensor([mel2.size(2)]).to(device)
+
+        feat2 = torchaudio.compliance.kaldi.fbank(ref_16k, num_mel_bins=80, dither=0, sample_frequency=16000)
+        feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
+        style2 = campplus(feat2.unsqueeze(0))
+
+        # RMVPE F0 extraction + spectral raspy-vowel dropout repair
+        f0_ori_np = f0_extractor.infer_from_audio(ref_16k[0].cpu().numpy(), thred=0.03).astype(np.float32)
+        src_16k_np = src_16k[0].cpu().numpy().astype(np.float32)
+        f0_alt_raw = f0_extractor.infer_from_audio(src_16k_np, thred=0.03).astype(np.float32)
+
+        n_f0 = len(f0_alt_raw)
+        trimmed = src_16k_np[: n_f0 * 160]
+        if len(trimmed) < n_f0 * 160:
+            trimmed = np.pad(trimmed, (0, n_f0 * 160 - len(trimmed)))
+        rms_100 = np.sqrt(np.mean(trimmed.reshape(n_f0, 160) ** 2, axis=1)).astype(np.float32)
+        if len(src_16k_np) > DEFAULT_HP_PADLEN + 4:
+            filt16 = filtfilt(DEFAULT_HP_B, DEFAULT_HP_A, src_16k_np.astype(np.float64), padlen=DEFAULT_HP_PADLEN).astype(np.float32)
+        else:
+            filt16 = src_16k_np
+        f0_alt_rep, rep_stats = repair_raspy_vowel_f0_dropouts(f0_alt_raw, rms_100, filt16)
+
+        if semi_shift != 0:
+            f0_alt_rep = np.where(f0_alt_rep > 1.0, f0_alt_rep * (2.0 ** (semi_shift / 12.0)), 0.0).astype(np.float32)
+
+        F0_ori = torch.from_numpy(f0_ori_np).to(device)[None]
+        F0_alt = torch.from_numpy(f0_alt_rep).to(device)[None]
+
+        cond, _, _, _, _ = model.length_regulator(S_alt, ylens=target_lengths, n_quantizers=3, f0=F0_alt)
+        prompt_cond, _, _, _, _ = model.length_regulator(S_ori, ylens=target2_lengths, n_quantizers=3, f0=F0_ori)
+
+        # 4. Chunked DiT flow-matching synthesis + BigVGAN v2 vocoder
+        max_context_window = sr // hop_length * 30
+        overlap_frame_len = 16
+        overlap_wave_len = overlap_frame_len * hop_length
+        max_source_window = max(64, max_context_window - mel2.size(2))
+        total_frames = int(cond.size(1))
+        est_chunks = max(1, (total_frames + max_source_window - overlap_frame_len - 1) // max(1, max_source_window - overlap_frame_len))
+
+        processed = 0
+        chunks: List[np.ndarray] = []
+        chunk_idx = 0
+        prev_chunk: Optional[torch.Tensor] = None
+
+        while processed < total_frames:
+            chunk_idx += 1
+            pct = 32 + int(50 * min(1.0, (chunk_idx - 1) / float(est_chunks)))
+            _emit_stage(
+                progress_cb,
+                "SYNTHESIZING",
+                pct,
+                f"正在运行 Seed-VC 44.1kHz Singing DiT 扩散合成（分段 {chunk_idx}/{est_chunks}，{diffusion_steps} 步）...",
+            )
+            chunk_cond = cond[:, processed : processed + max_source_window]
+            is_last = processed + max_source_window >= total_frames
+            cat_cond = torch.cat([prompt_cond, chunk_cond], dim=1)
+
+            with torch.amp.autocast("cuda", enabled=use_half, dtype=torch.float16) if use_half else torch.no_grad():
+                vc_target = model.cfm.inference(
+                    cat_cond,
+                    torch.LongTensor([cat_cond.size(1)]).to(device),
+                    mel2,
+                    style2,
+                    None,
+                    diffusion_steps,
+                    inference_cfg_rate=cfg_rate,
+                )
+            vc_target = vc_target[:, :, mel2.size(-1) :]
+            vc_wave = bigvgan_model(vc_target.float()).squeeze()[None, :]
+
+            if processed == 0:
+                if is_last:
+                    chunks.append(vc_wave[0].cpu().numpy())
+                    break
+                chunks.append(vc_wave[0, :-overlap_wave_len].cpu().numpy())
+                prev_chunk = vc_wave[0, -overlap_wave_len:]
+                processed += vc_target.size(2) - overlap_frame_len
+            elif is_last:
+                assert prev_chunk is not None
+                chunks.append(_crossfade(prev_chunk.cpu().numpy(), vc_wave[0].cpu().numpy(), overlap_wave_len))
+                break
+            else:
+                assert prev_chunk is not None
+                chunks.append(_crossfade(prev_chunk.cpu().numpy(), vc_wave[0, :-overlap_wave_len].cpu().numpy(), overlap_wave_len))
+                prev_chunk = vc_wave[0, -overlap_wave_len:]
+                processed += vc_target.size(2) - overlap_frame_len
+
+        wave_44k = np.concatenate(chunks).astype(np.float32)
+
+    # 5. High-precision resample 44.1kHz -> 48kHz & Studio Mastering Vocal Chain
+    _emit_stage(progress_cb, "MASTERING", 86, "正在执行 48kHz 录音棚人声母带链（动态 EQ / 压限 / Plate 混响）与 320kbps MP3 编码...")
+    g_up = int(np.gcd(sr, 48000))
+    wave_48k = resample_poly(wave_44k, 48000 // g_up, sr // g_up).astype(np.float32)
+    mastered_stereo = apply_studio_vocal_chain(
+        vocal_48k_mono=wave_48k,
+        src_dry_48k_mono=src_48k,
+        sr=48000,
+        reverb_wet=reverb_wet,
+    )
+
+    tmp_wav = out_dir / "_baked_vocal_48k.wav"
+    baked_mp3 = out_dir / "baked_vocal.mp3"
+    sf.write(str(tmp_wav), mastered_stereo, 48000, subtype="PCM_16")
+
+    ff = _find_ffmpeg(root)
+    subprocess.run(
+        [
+            ff, "-y", "-v", "error",
+            "-i", str(tmp_wav),
+            "-ar", "48000", "-ac", "2",
+            "-c:a", "libmp3lame", "-b:a", f"{bitrate_kbps}k",
+            str(baked_mp3),
+        ],
+        check=True,
+    )
+    tmp_wav.unlink(missing_ok=True)
+
+    elapsed = round(time.perf_counter() - t_start, 2)
+    rms_db = round(20.0 * np.log10(float(np.sqrt(np.mean(mastered_stereo ** 2))) + 1e-9), 2)
+    meta = {
+        "engine": "seedvc_44k_dit_bigvgan_v2",
+        "model_mode": model_mode,
+        "device": str(device),
+        "sample_rate": 48000,
+        "channels": 2,
+        "duration_frames": int(len(mastered_stereo)),
+        "duration_sec": round(len(mastered_stereo) / 48000.0, 3),
+        "bitrate_kbps": bitrate_kbps,
+        "diffusion_steps": diffusion_steps,
+        "cfg_rate": cfg_rate,
+        "pitch_shift_semitones": semi_shift,
+        "reverb_wet": reverb_wet,
+        "rms_db": rms_db,
+        "ref_stats": ref_stats,
+        "f0_repair": rep_stats,
+        "elapsed_sec": elapsed,
+    }
+    meta_path = out_dir / "meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    _emit_stage(progress_cb, "DONE", 100, f"Seed-VC 离线合成与母带精修完成（耗时 {elapsed:.1f}s）")
+    return meta

@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -25,10 +26,17 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from compute_agent.auth import AgentAuthConfig, HmacVerifier
-from compute_agent.cache_cleaner import CacheCleaner, validate_managed_exp_name, validate_managed_media_key
+from compute_agent.cache_cleaner import (
+    CacheCleaner,
+    validate_managed_exp_name,
+    validate_managed_media_key,
+    validate_managed_synth_key,
+)
 from compute_agent.job_runner import TrainingJobRunner, query_gpu_info
 from compute_agent.media_runner import MediaJobRunner, check_media_models_status, validate_safe_source_url
 from compute_agent.process_guard import install_console_ctrl_cleanup
+from compute_agent.seedvc_engine import check_seedvc_models_status
+from compute_agent.seedvc_runner import SeedVcJobRunner
 from compute_agent.webui_manager import WebUiProcessManager
 
 
@@ -65,12 +73,14 @@ def create_app(
     )
     runner = TrainingJobRunner(repo_root=root, python_exe=py_exe)
     media_runner = MediaJobRunner(repo_root=root, python_exe=py_exe, training_busy_fn=runner.is_busy)
+    synth_runner = SeedVcJobRunner(repo_root=root, python_exe=py_exe, training_busy_fn=runner.is_busy)
     cleaner = CacheCleaner(repo_root=root)
 
-    app = FastAPI(title="VocalGenie myrvc Compute Agent", version="1.1.0")
+    app = FastAPI(title="VocalGenie myrvc Compute Agent", version="1.2.0")
     app.state.webui_manager = webui_mgr
     app.state.job_runner = runner
     app.state.media_runner = media_runner
+    app.state.synth_runner = synth_runner
     app.state.cache_cleaner = cleaner
 
     async def auth_json(request: Request) -> None:
@@ -85,6 +95,7 @@ def create_app(
             webui_mgr.ensure_synced()
 
     def _cleanup_all_children() -> None:
+        synth_runner.shutdown()
         media_runner.shutdown()
         runner.shutdown()
         webui_mgr.shutdown()
@@ -100,11 +111,14 @@ def create_app(
     def health() -> Dict[str, Any]:
         active_exps = runner.active_exp_names()
         active_media = media_runner.active_job_keys()
+        active_synth = synth_runner.active_job_keys()
         disk = cleaner.get_disk_and_cache_stats(
             active_exp_names=active_exps,
             active_media_keys=active_media,
+            active_synth_keys=active_synth,
         )
         m_models = check_media_models_status(root)
+        s_models = check_seedvc_models_status(root)
         return {
             "status": "BUSY" if runner.is_busy() else "ONLINE",
             "active_job_id": runner.active_job_id(),
@@ -114,6 +128,11 @@ def create_app(
             "active_media_keys": sorted(active_media),
             "media_models": m_models,
             "media_models_ready": m_models["ready"],
+            "synth_status": "BUSY" if synth_runner.is_busy() else "IDLE",
+            "active_synth_job_id": synth_runner.active_job_id(),
+            "active_synth_keys": sorted(active_synth),
+            "seedvc_models": s_models,
+            "seedvc_ready": s_models["ready"],
             "enable_webui": webui_mgr.enabled,
             "webui_running": webui_mgr.is_running(),
             "webui_port": webui_mgr.webui_port,
@@ -375,17 +394,196 @@ def create_app(
             media_type = "application/octet-stream"
         return FileResponse(path=str(path), filename=filename, media_type=media_type)
 
+    # ==================== Seed-VC 云端离线合成车道 ====================
+
+    @app.post("/api/v1/synth/jobs", dependencies=[Depends(auth_stream)])
+    async def start_synth_job(request: Request) -> Dict[str, Any]:
+        raw_spec_b64 = (request.headers.get("X-VG-Job-Spec") or "").strip()
+        if not raw_spec_b64:
+            raise HTTPException(status_code=400, detail="Missing X-VG-Job-Spec header")
+        if len(raw_spec_b64) > MAX_JOB_SPEC_HEADER_LEN:
+            raise HTTPException(status_code=400, detail="X-VG-Job-Spec header too large")
+        try:
+            spec = json.loads(base64.b64decode(raw_spec_b64).decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid X-VG-Job-Spec header: {exc}")
+        if not isinstance(spec, dict):
+            raise HTTPException(status_code=400, detail="X-VG-Job-Spec must decode to a JSON object")
+
+        try:
+            job_key = validate_managed_synth_key(spec.get("job_key", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        allow_overlap = bool(spec.get("allow_overlap", True))
+        if synth_runner.is_busy():
+            raise HTTPException(status_code=409, detail=f"Synth lane is BUSY (active={synth_runner.active_job_id()})")
+        if not allow_overlap and runner.is_busy():
+            raise HTTPException(status_code=409, detail="Training lane is BUSY and allow_overlap=false")
+
+        dry_url = str(spec.get("dry_vocal_url") or "").strip() or None
+        ref_url = str(spec.get("ref_vocal_url") or "").strip() or None
+        for u in (dry_url, ref_url):
+            if u:
+                try:
+                    validate_safe_source_url(u)
+                except (ValueError, RuntimeError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+
+        min_free_gb = max(0.0, float(os.environ.get("VG_AGENT_MIN_FREE_GB", "5")))
+        if min_free_gb > 0:
+            free_bytes = shutil.disk_usage(str(root)).free
+            if free_bytes < int(min_free_gb * 1024 * 1024 * 1024):
+                raise HTTPException(
+                    status_code=507,
+                    detail=f"Insufficient disk space: free={free_bytes // (1024 * 1024)} MB < required={int(min_free_gb * 1024)} MB",
+                )
+
+        job_dir = root / "synth_jobs" / job_key
+        job_dir.mkdir(parents=True, exist_ok=True)
+        bundle_path = job_dir / "inputs.zip"
+        local_dry: Optional[Path] = None
+        local_ref: Optional[Path] = None
+        local_ft: Optional[Path] = None
+
+        def _cleanup_synth_upload() -> None:
+            try:
+                if job_dir.is_dir():
+                    shutil.rmtree(job_dir, ignore_errors=True)
+            except OSError:
+                pass
+
+        max_bundle_mb = max(50, int(os.environ.get("VG_AGENT_MAX_SYNTH_BUNDLE_MB", "400")))
+        max_bundle_bytes = max_bundle_mb * 1024 * 1024
+        written = 0
+        try:
+            with bundle_path.open("wb") as out:
+                async for chunk in request.stream():
+                    if chunk:
+                        written += len(chunk)
+                        if written > max_bundle_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Synth input bundle exceeds limit ({max_bundle_mb} MB)",
+                            )
+                        out.write(chunk)
+            if written > 0:
+                with zipfile.ZipFile(bundle_path, "r") as zf:
+                    total_unpacked = 0
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        fname = Path(info.filename).name
+                        if not fname or fname != info.filename or ".." in info.filename:
+                            raise HTTPException(status_code=400, detail=f"Invalid zip entry: {info.filename}")
+                        total_unpacked += info.file_size
+                        if total_unpacked > max_bundle_bytes * 2:
+                            raise HTTPException(status_code=413, detail="Unpacked synth bundle exceeds limit")
+                        ext = os.path.splitext(fname)[1].lower()
+                        lower = fname.lower()
+                        if lower.startswith("dry_vocal") and ext in ALLOWED_AUDIO_EXTS:
+                            dest = job_dir / f"dry_vocal{ext}"
+                            with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                            local_dry = dest
+                        elif lower.startswith("ref_vocal") and ext in ALLOWED_AUDIO_EXTS:
+                            dest = job_dir / f"ref_vocal{ext}"
+                            with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                            local_ref = dest
+                        elif lower.startswith("ft_ckpt") and ext in (".pth", ".pt"):
+                            dest = job_dir / f"ft_ckpt{ext}"
+                            with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                            local_ft = dest
+                bundle_path.unlink(missing_ok=True)
+            else:
+                bundle_path.unlink(missing_ok=True)
+        except BaseException:
+            _cleanup_synth_upload()
+            raise
+
+        if local_dry is None and not dry_url:
+            _cleanup_synth_upload()
+            raise HTTPException(status_code=400, detail="Missing dry_vocal input in zip bundle or dry_vocal_url")
+        if local_ref is None and not ref_url:
+            _cleanup_synth_upload()
+            raise HTTPException(status_code=400, detail="Missing ref_vocal input in zip bundle or ref_vocal_url")
+
+        dry_ext = os.path.splitext(str(spec.get("dry_filename") or "dry.mp3"))[1].lower() or ".mp3"
+        ref_ext = os.path.splitext(str(spec.get("ref_filename") or "ref.wav"))[1].lower() or ".wav"
+        if dry_ext not in ALLOWED_AUDIO_EXTS:
+            dry_ext = ".mp3"
+        if ref_ext not in ALLOWED_AUDIO_EXTS:
+            ref_ext = ".wav"
+
+        try:
+            return synth_runner.submit_job(
+                job_key=job_key,
+                user_id=int(spec.get("user_id", 0)),
+                master_song_id=int(spec.get("master_song_id", 0)),
+                voice_model_id=int(spec.get("voice_model_id", 0)),
+                synthesis_config=spec.get("synthesis_config") or {},
+                local_dry_path=local_dry,
+                local_ref_path=local_ref,
+                local_ft_ckpt_path=local_ft,
+                dry_vocal_url=dry_url,
+                ref_vocal_url=ref_url,
+                dry_ext=dry_ext,
+                ref_ext=ref_ext,
+                allow_overlap=allow_overlap,
+            )
+        except RuntimeError as exc:
+            _cleanup_synth_upload()
+            if str(exc).startswith("BUSY:"):
+                raise HTTPException(status_code=409, detail=str(exc))
+            raise HTTPException(status_code=500, detail=str(exc))
+        except Exception as exc:
+            _cleanup_synth_upload()
+            raise HTTPException(status_code=400, detail=f"Invalid synth job submission: {exc}")
+
+    @app.get("/api/v1/synth/jobs/{remote_job_id}", dependencies=[Depends(auth_json)])
+    def get_synth_job_status(remote_job_id: str) -> Dict[str, Any]:
+        job = synth_runner.get_job(remote_job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Synth job not found: {remote_job_id}")
+        return job
+
+    @app.post("/api/v1/synth/jobs/{remote_job_id}/cancel", dependencies=[Depends(auth_json)])
+    def cancel_synth_job(remote_job_id: str) -> Dict[str, Any]:
+        try:
+            return synth_runner.cancel_job(remote_job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Synth job not found: {remote_job_id}")
+
+    @app.get("/api/v1/synth/jobs/{remote_job_id}/artifacts/{filename}", dependencies=[Depends(auth_stream)])
+    def download_synth_artifact(remote_job_id: str, filename: str) -> FileResponse:
+        path = synth_runner.get_artifact_path(remote_job_id, filename)
+        if not path:
+            raise HTTPException(status_code=404, detail=f"Synth artifact not available: {filename}")
+        if filename.endswith(".json"):
+            media_type = "application/json"
+        elif filename.endswith(".mp3"):
+            media_type = "audio/mpeg"
+        elif filename.endswith(".wav"):
+            media_type = "audio/wav"
+        else:
+            media_type = "application/octet-stream"
+        return FileResponse(path=str(path), filename=filename, media_type=media_type)
+
     @app.get("/api/v1/cache/stats", dependencies=[Depends(auth_json)])
     def cache_stats() -> Dict[str, Any]:
         return cleaner.get_disk_and_cache_stats(
             active_exp_names=runner.active_exp_names(),
             active_media_keys=media_runner.active_job_keys(),
+            active_synth_keys=synth_runner.active_job_keys(),
         )
 
     @app.post("/api/v1/cache/cleanup", dependencies=[Depends(auth_json)])
     def cache_cleanup(req: CacheCleanupReq) -> Dict[str, Any]:
         active = runner.active_exp_names()
         active_media = media_runner.active_job_keys()
+        active_synth = synth_runner.active_job_keys()
         mode = (req.mode or "job").strip().lower()
         try:
             if mode == "job":
@@ -407,10 +605,19 @@ def create_app(
                     job_key=target_key,
                     active_media_keys=active_media,
                 )
+            if mode == "synth_job":
+                target_key = req.job_key or req.exp_name
+                if not target_key:
+                    raise HTTPException(status_code=400, detail="job_key is required for mode=synth_job")
+                return cleaner.cleanup_synth_job(
+                    job_key=target_key,
+                    active_synth_keys=active_synth,
+                )
             if mode == "all_idle":
                 return cleaner.cleanup_all_idle(
                     active_exp_names=active,
                     active_media_keys=active_media,
+                    active_synth_keys=active_synth,
                     keep_exp_names=req.keep_exp_names,
                     remove_weights=req.remove_weights,
                     remove_exports=req.remove_exports,

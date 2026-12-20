@@ -676,6 +676,41 @@ class RoformerVocalSeparator:
             torch.cuda.empty_cache()
 
 
+def run_single_roformer_dereverb(
+    mono_audio: np.ndarray,
+    sr: int,
+    repo_root: Path,
+    mode: str = "less_aggressive",
+    device: str = "auto",
+) -> np.ndarray:
+    """对单声道用户参考干声执行一次 Mel-Band-RoFormer 去混响，消除手机室内录音房间味。"""
+    arr = np.asarray(mono_audio, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr.mean(axis=1)
+    in_len = len(arr)
+    stereo = np.stack([arr, arr], axis=-1).astype(np.float32)
+    if int(sr) != ROFORMER_SAMPLE_RATE:
+        stereo_44k = resample_audio(stereo, int(sr), ROFORMER_SAMPLE_RATE)
+    else:
+        stereo_44k = np.ascontiguousarray(stereo, dtype=np.float32)
+
+    sep = RoformerVocalSeparator(repo_root=repo_root, device=device, auto_download=False)
+    try:
+        d_key = "dereverb_aggr" if mode == "aggressive" else "dereverb_less"
+        noreverb_44k, _, _ = sep._run_single_stage(d_key, stereo_44k, use_amp=True)
+    finally:
+        sep.release_all()
+
+    out_mono = 0.5 * (noreverb_44k[:, 0] + noreverb_44k[:, 1])
+    if int(sr) != ROFORMER_SAMPLE_RATE:
+        out_mono = resample_audio(out_mono[:, None], ROFORMER_SAMPLE_RATE, int(sr))[:, 0]
+    if len(out_mono) > in_len:
+        out_mono = out_mono[:in_len]
+    elif len(out_mono) < in_len:
+        out_mono = np.pad(out_mono, (0, in_len - len(out_mono)))
+    return np.ascontiguousarray(out_mono, dtype=np.float32)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="VocalGenie RoFormer 分离模块 CLI（支持权重下载与单曲测试）")
     parser.add_argument("--download", action="store_true", help="下载推荐 2 件套 RoFormer 权重 (ep_368 + dereverb_less，约 1.48 GB)")
