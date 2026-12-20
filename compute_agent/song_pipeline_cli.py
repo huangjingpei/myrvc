@@ -26,6 +26,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 os.environ.setdefault("RVC_CUDA_GRAPH", "0")
 
+from compute_agent.roformer_separator import (
+    RoformerSeparationConfig,
+    RoformerVocalSeparator,
+)
 from compute_agent.song_separator import (
     CleanSeparationConfig,
     CleanVocalSeparator,
@@ -144,6 +148,12 @@ def run_pipeline(
     out_dir.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = _find_ffmpeg(repo_root)
 
+    separator_engine = str(
+        cfg_dict.get("separatorEngine", cfg_dict.get("separator_engine", "mdx_multistage")) or "mdx_multistage"
+    ).strip().lower()
+    if separator_engine not in ("mdx_multistage", "roformer_multistage"):
+        separator_engine = "mdx_multistage"
+
     preset = str(cfg_dict.get("mdxPreset", cfg_dict.get("preset", "natural")) or "natural").strip().lower()
     if preset not in ("natural", "dry", "pure_voc_ft"):
         preset = "natural"
@@ -180,18 +190,6 @@ def run_pipeline(
     if dur_sec < 10.0 or dur_sec > 900.0:
         raise ValueError(f"原曲时长超出允许范围（10s~15min），当前 {dur_sec:.1f}s")
 
-    sep_model_dir = repo_root / "assets" / "separation"
-    sep_cfg = CleanSeparationConfig.from_preset(
-        preset,
-        extract_accompaniment=True,
-        use_karaoke=use_karaoke,
-        use_dereverb=use_dereverb,
-        overlap=overlap,
-        denoise_mdx=denoise_mdx,
-        gate_threshold_db=gate_db,
-        accomp_residual_suppression_db=accomp_supp_db,
-    )
-
     def _on_sep_progress(msg: str) -> None:
         pct = 20
         if "Stage 1" in msg:
@@ -204,27 +202,58 @@ def run_pipeline(
             pct = 56
         _emit_stage("SEPARATING", pct, msg)
 
-    separator = CleanVocalSeparator(
-        model_dir=sep_model_dir,
-        device="auto",
-        gpu_id=0,
-        threads=max(1, min(4, os.cpu_count() or 2)),
-        auto_download=auto_download,
-        preload=False,
-        gpu_mem_limit_mb=gpu_mem_limit_mb,
-        release_after_stage=True,
-    )
-    try:
-        res = separator.separate_audio(
-            stereo_48k,
-            INTERNAL_SAMPLE_RATE,
-            config=sep_cfg,
-            progress_cb=_on_sep_progress,
+    if separator_engine == "roformer_multistage":
+        rf_cfg = RoformerSeparationConfig.from_dict(cfg_dict)
+        separator: Any = RoformerVocalSeparator(
+            repo_root=repo_root,
+            device="auto",
+            gpu_id=0,
+            auto_download=auto_download,
         )
-    finally:
-        separator.release_all()
-        del separator, stereo_48k
-        gc.collect()
+        try:
+            res = separator.separate_audio(
+                stereo_48k,
+                INTERNAL_SAMPLE_RATE,
+                config=rf_cfg,
+                progress_cb=_on_sep_progress,
+            )
+        finally:
+            separator.release_all()
+            del separator, stereo_48k
+            gc.collect()
+    else:
+        sep_model_dir = repo_root / "assets" / "separation"
+        sep_cfg = CleanSeparationConfig.from_preset(
+            preset,
+            extract_accompaniment=True,
+            use_karaoke=use_karaoke,
+            use_dereverb=use_dereverb,
+            overlap=overlap,
+            denoise_mdx=denoise_mdx,
+            gate_threshold_db=gate_db,
+            accomp_residual_suppression_db=accomp_supp_db,
+        )
+        separator = CleanVocalSeparator(
+            model_dir=sep_model_dir,
+            device="auto",
+            gpu_id=0,
+            threads=max(1, min(4, os.cpu_count() or 2)),
+            auto_download=auto_download,
+            preload=False,
+            gpu_mem_limit_mb=gpu_mem_limit_mb,
+            release_after_stage=True,
+        )
+        try:
+            res = separator.separate_audio(
+                stereo_48k,
+                INTERNAL_SAMPLE_RATE,
+                config=sep_cfg,
+                progress_cb=_on_sep_progress,
+            )
+        finally:
+            separator.release_all()
+            del separator, stereo_48k
+            gc.collect()
 
     accomp_48k = res.accompaniment
     if accomp_48k is None:
@@ -320,6 +349,7 @@ def run_pipeline(
     vocal_wav.unlink(missing_ok=True)
 
     meta = {
+        "separator_engine": separator_engine,
         "preset": preset,
         "accomp_mode": accomp_mode,
         "backing_mix_ratio": backing_mix if accomp_mode == "inst_plus_backing" else 0.0,

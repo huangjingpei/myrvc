@@ -35,6 +35,7 @@ from compute_agent.cache_cleaner import validate_managed_media_key
 from compute_agent.job_runner import _tail_text, sha256_file
 from compute_agent.lrc_generator import check_asr_status
 from compute_agent.process_guard import assign_child_to_kill_on_close
+from compute_agent.roformer_separator import check_roformer_models_status
 from compute_agent.song_separator import BUILTIN_MODEL_SPECS
 from compute_agent.vgfeat_extractor import check_vgfeat_models
 from compute_agent.webui_manager import terminate_process_tree
@@ -176,7 +177,7 @@ def download_source_url_streaming(
         raise RuntimeError(f"SOURCE_DOWNLOAD_FAILED: {type(exc).__name__}: {safe_err}") from exc
 
 
-def check_media_models_status(repo_root: Path) -> Dict[str, Any]:
+def check_media_models_status(repo_root: Path, sep_cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     sep_dir = Path(repo_root) / "assets" / "separation"
     required_sep = ("voc_ft", "inst_hq3", "kara_2", "reverb_hq")
     missing_sep = [
@@ -184,13 +185,26 @@ def check_media_models_status(repo_root: Path) -> Dict[str, Any]:
         for k in required_sep
         if not (sep_dir / BUILTIN_MODEL_SPECS[k].filename).is_file()
     ]
+    rf = check_roformer_models_status(repo_root, sep_cfg)
     vf = check_vgfeat_models(repo_root)
     asr = check_asr_status(repo_root)
-    sep_ready = len(missing_sep) == 0 or os.environ.get("VG_AGENT_AUTO_DOWNLOAD_SEP_MODELS", "0").strip() == "1"
+    auto_dl = os.environ.get("VG_AGENT_AUTO_DOWNLOAD_SEP_MODELS", "0").strip() == "1"
+    mdx_ready = len(missing_sep) == 0 or auto_dl
+    rf_ready = bool(rf["ready"])
+    engine = str((sep_cfg or {}).get("separatorEngine", "mdx_multistage") or "mdx_multistage").strip().lower()
+    if sep_cfg is not None and engine == "roformer_multistage":
+        active_sep_ready = rf_ready
+    elif sep_cfg is not None:
+        active_sep_ready = mdx_ready
+    else:
+        active_sep_ready = mdx_ready or rf_ready
     return {
-        "ready": bool(sep_ready and vf["ready"]),
+        "ready": bool(active_sep_ready and vf["ready"]),
         "separation_ready": len(missing_sep) == 0,
         "missing_separation": missing_sep,
+        "roformer_ready": rf["files_ready"],
+        "missing_roformer": rf["missing"],
+        "roformer_models": rf["models"],
         "vgfeat_ready": vf["ready"],
         "vgfeat_backend": vf["backend"],
         "missing_vgfeat": vf["missing"],
@@ -451,12 +465,18 @@ class MediaJobRunner:
             job_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1. 模型预检（秒级失败，避免下载完大文件才报错）
-            m_status = check_media_models_status(self.repo_root)
+            # 1. 按当前任务选择的分离引擎做模型预检（互不阻断：缺 RoFormer 不影响老 MDX-Net）
+            engine = str((sep_cfg or {}).get("separatorEngine", "mdx_multistage") or "mdx_multistage").strip().lower()
+            m_status = check_media_models_status(self.repo_root, sep_cfg or {})
             if not m_status["ready"]:
-                missing = m_status["missing_separation"] + m_status["missing_vgfeat"]
+                if engine == "roformer_multistage":
+                    missing = m_status["missing_roformer"] + m_status["missing_vgfeat"]
+                    hint = "（可在算力机 myrvc 根目录执行: python compute_agent/roformer_separator.py --download 或 --download-all）" if m_status["missing_roformer"] else ""
+                else:
+                    missing = m_status["missing_separation"] + m_status["missing_vgfeat"]
+                    hint = ""
                 raise FileNotFoundError(
-                    f"算力机缺少分离或特征模型文件：{', '.join(missing[:6])}"
+                    f"算力机缺少分离或特征模型文件：{', '.join(missing[:6])}{hint}"
                 )
 
             # 2. 获取原曲（R2 短时预签名直拉，不落明文签名；或使用后端已推送的本地文件）
