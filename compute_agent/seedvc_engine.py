@@ -218,9 +218,9 @@ def _high_shelf_eq(x: np.ndarray, sr: int, f0: float, gain_db: float, S: float =
 def _soft_compressor(
     x: np.ndarray,
     sr: int,
-    thresh_db: float = -18.0,
-    ratio: float = 2.6,
-    makeup_db: float = 1.8,
+    thresh_db: float = -19.0,
+    ratio: float = 2.2,
+    makeup_db: float = 1.5,
 ) -> np.ndarray:
     hop = max(1, sr // 100)  # 10ms
     n_fr = max(1, len(x) // hop)
@@ -232,7 +232,8 @@ def _soft_compressor(
     smooth_gr = np.zeros_like(gr_db)
     cur = 0.0
     for i, g in enumerate(gr_db):
-        alpha = 0.55 if g < cur else 0.12
+        # 柔和起音 (~25ms) + 平滑释放 (~130ms)，保留元音自然动态与圆润感
+        alpha = 0.35 if g < cur else 0.08
         cur = (1.0 - alpha) * cur + alpha * float(g)
         smooth_gr[i] = cur
     gains = (10.0 ** ((smooth_gr + makeup_db) / 20.0)).astype(np.float32)
@@ -247,11 +248,11 @@ def _soft_compressor(
 def _studio_plate_reverb(
     mono: np.ndarray,
     sr: int,
-    wet: float = 0.10,
-    decay_sec: float = 1.10,
-    predelay_ms: float = 22.0,
+    wet: float = 0.14,
+    decay_sec: float = 1.35,
+    predelay_ms: float = 24.0,
 ) -> np.ndarray:
-    """干净的录音棚短板式立体声混响（带通 320Hz..5.2kHz 仅作用于湿声，不糊吐字）。"""
+    """温暖圆润的录音棚短板式立体声混响（带通 220Hz..4.2kHz，柔和包裹干声而不糊吐字）。"""
     if wet <= 1e-4:
         return np.stack([mono, mono], axis=-1).astype(np.float32)
     from scipy.signal import butter, fftconvolve, sosfiltfilt
@@ -260,11 +261,11 @@ def _studio_plate_reverb(
     ir_len = int(sr * decay_sec)
     t = np.arange(ir_len, dtype=np.float32) / float(sr)
     env = np.exp(-6.9 * t / decay_sec)
-    onset = np.minimum(1.0, t / 0.015)
+    onset = np.minimum(1.0, t / 0.018)
     ir_l = rng.standard_normal(ir_len).astype(np.float32) * env * onset
     ir_r = rng.standard_normal(ir_len).astype(np.float32) * env * onset
 
-    sos_bp = butter(2, [320.0, 5200.0], btype="bandpass", fs=sr, output="sos")
+    sos_bp = butter(2, [220.0, 4200.0], btype="bandpass", fs=sr, output="sos")
     ir_l = sosfiltfilt(sos_bp, ir_l.astype(np.float64)).astype(np.float32)
     ir_r = sosfiltfilt(sos_bp, ir_r.astype(np.float64)).astype(np.float32)
     ir_l /= float(np.sqrt(np.sum(ir_l ** 2))) + 1e-9
@@ -332,12 +333,13 @@ def select_best_reference_window(audio_44k: np.ndarray, sr: int = 44100, window_
         active_ratio = float(np.mean(fr_rms > 0.018))
         med_rms = float(np.median(fr_rms[fr_rms > 0.018])) if active_ratio > 0.1 else 0.0
         clip_ratio = float(np.mean(np.abs(seg) > 0.97))
-        # 额外奖励 600-3500Hz 人声中频能量占比，优先选吐字清晰不发闷的段落
+        # 优先挑选 150-2800Hz 胸声与中频都饱满圆润的歌唱段落，避免偏尖偏细的朗读片段
         spec = np.abs(np.fft.rfft(seg[::2] * np.hanning(len(seg[::2])))) ** 2
         freqs = np.fft.rfftfreq(len(seg[::2]), 2.0 / sr)
         total_e = float(np.sum(spec)) + 1e-12
-        mid_ratio = float(np.sum(spec[(freqs >= 600.0) & (freqs <= 3500.0)])) / total_e
-        score = active_ratio * 2.2 + min(med_rms * 4.0, 1.0) + mid_ratio * 1.8 - clip_ratio * 10.0
+        warm_body_ratio = float(np.sum(spec[(freqs >= 150.0) & (freqs <= 2800.0)])) / total_e
+        harsh_ratio = float(np.sum(spec[(freqs >= 4500.0) & (freqs <= 9000.0)])) / total_e
+        score = active_ratio * 2.2 + min(med_rms * 4.0, 1.0) + warm_body_ratio * 1.6 - harsh_ratio * 1.2 - clip_ratio * 10.0
         if score > best_score:
             best_score = score
             best_start = start
@@ -350,15 +352,15 @@ def prepare_clean_user_reference(
     out_wav_path: Path,
     repo_root: Path,
     auto_clean_ref: bool = True,
-    target_sec: float = 14.5,
+    target_sec: float = 18.0,
     sr: int = 44100,
 ) -> Dict[str, Any]:
     """
-    自动清洗用户干声：
-      1) 自动优选最清晰、有效语音密度最高的 20s 片段；
+    自动清洗用户干声（保持本人自然胸声厚度，绝不做提前削低频/拉高频导致模型学偏）：
+      1) 自动优选胸声与中频最饱满、无削波的 24s 片段；
       2) 若算力机已安装 Mel-Band-RoFormer 去混响权重，先做一次温和去房间混响；
-      3) 85Hz 高通 + -2.5dB@240Hz 去近讲轰鸣 + +2.5dB@3.5kHz 清晰度 + +1.5dB@9kHz 空气感；
-      4) librosa.effects.split(top_db=28) 去除长呼吸与环境底噪间隙，平缓淡入淡出拼接至 14~15s；
+      3) 仅做 70Hz 柔和高通去除极低频轰鸣（完整保留 150-300Hz 本人胸声圆润感）；
+      4) librosa.effects.split(top_db=28) 去除长呼吸与环境底噪间隙，平缓淡入淡出拼接至 ~18s；
       5) 归一化至 -17.5 dBFS RMS（峰值不超 -1.5 dBFS）。
     """
     import librosa
@@ -367,7 +369,7 @@ def prepare_clean_user_reference(
 
     raw = _load_audio_mono(ref_audio_path, sr, repo_root)
     raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    seg = select_best_reference_window(raw, sr=sr, window_sec=22.0)
+    seg = select_best_reference_window(raw, sr=sr, window_sec=24.0)
 
     dereverb_applied = False
     if auto_clean_ref:
@@ -379,14 +381,12 @@ def prepare_clean_user_reference(
                 seg = run_single_roformer_dereverb(seg, sr=sr, repo_root=repo_root, mode="less_aggressive")
                 dereverb_applied = True
         except Exception:
-            # RoFormer dereverb helper is optional; EQ + silence trim still gives clean studio ref
+            # RoFormer dereverb helper is optional; HPF + silence trim still gives clean studio ref
             dereverb_applied = False
 
-        sos_hp = butter(4, 85.0, btype="highpass", fs=sr, output="sos")
+        # 仅去除 70Hz 以下极低频近讲轰鸣，完整保留本人胸声温暖厚度，避免与成品母带二次叠加削薄
+        sos_hp = butter(4, 70.0, btype="highpass", fs=sr, output="sos")
         seg = sosfiltfilt(sos_hp, seg.astype(np.float64)).astype(np.float32)
-        seg = _peaking_eq(seg, sr, 240.0, -2.5, 1.0)
-        seg = _peaking_eq(seg, sr, 3500.0, +2.5, 0.9)
-        seg = _high_shelf_eq(seg, sr, 9000.0, +1.5, 0.7)
 
     # Strip long silence / breath gaps while preserving crisp 15ms fades
     intervals = librosa.effects.split(seg, top_db=28, frame_length=2048, hop_length=512)
@@ -439,10 +439,10 @@ def apply_studio_vocal_chain(
     vocal_48k_mono: np.ndarray,
     src_dry_48k_mono: np.ndarray,
     sr: int = 48000,
-    reverb_wet: float = 0.10,
+    reverb_wet: float = 0.14,
 ) -> np.ndarray:
     """
-    录音棚级离线母带人声链，输出 48kHz 立体声 float32（直接作为 CLOUD_BAKED 的 baked_vocal 轨，
+    温暖圆润取向的录音棚级离线母带人声链，输出 48kHz 立体声 float32（作为 CLOUD_BAKED 的 baked_vocal 轨，
     客户端播放时与母带 accomp 轨实时叠加混合，完整保留音量调节、切原唱/自己唱与直播功能）。
     """
     from scipy.signal import butter, sosfiltfilt
@@ -454,15 +454,15 @@ def apply_studio_vocal_chain(
     v = vocal_48k_mono[:n].astype(np.float32)
     ref = src_dry_48k_mono[:n].astype(np.float32)
 
-    # 1. Reference-envelope silence gate (eliminates inter-phrase diffusion floor noise)
+    # 1. 平滑句尾静音门控（释放 ~160ms，完整保留自然尾音与圆润衰减，不截断气声）
     hop = sr // 100
     n_fr = max(1, n // hop)
     ref_rms = np.sqrt(np.mean(ref[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
-    gate = np.clip((ref_rms - 0.0025) / (0.011 - 0.0025), 0.0, 1.0)
+    gate = np.clip((ref_rms - 0.0020) / (0.010 - 0.0020), 0.0, 1.0)
     g_sm = np.zeros_like(gate)
     cur = 0.0
     for i, val in enumerate(gate):
-        cur = max(float(val), cur * 0.89)
+        cur = max(float(val), cur * 0.94)
         g_sm[i] = cur
     g_full = np.interp(
         np.arange(n, dtype=np.float32),
@@ -471,15 +471,18 @@ def apply_studio_vocal_chain(
     )
     v = (v * g_full).astype(np.float32)
 
-    # 2. Studio EQ: 85Hz HPF + -2dB@260Hz de-mud + +2.2dB@3.2kHz presence + +1.8dB@9.5kHz air
-    sos_hp = butter(4, 85.0, btype="highpass", fs=sr, output="sos")
+    # 2. 温暖圆润录音棚 EQ：75Hz 柔和高通 + +1.5dB@180Hz 胸声圆润 + -0.8dB@380Hz 轻去箱声
+    #    + +1.0dB@2.8kHz 温和清晰度 + -1.2dB@5.5kHz 柔化数码尖刺 + +0.8dB@10kHz 丝滑空气感
+    sos_hp = butter(4, 75.0, btype="highpass", fs=sr, output="sos")
     v = sosfiltfilt(sos_hp, v.astype(np.float64)).astype(np.float32)
-    v = _peaking_eq(v, sr, 260.0, -2.0, 1.1)
-    v = _peaking_eq(v, sr, 3200.0, +2.2, 0.85)
-    v = _high_shelf_eq(v, sr, 9500.0, +1.8, 0.7)
+    v = _peaking_eq(v, sr, 180.0, +1.5, 0.9)
+    v = _peaking_eq(v, sr, 380.0, -0.8, 1.2)
+    v = _peaking_eq(v, sr, 2800.0, +1.0, 0.9)
+    v = _peaking_eq(v, sr, 5500.0, -1.2, 1.4)
+    v = _high_shelf_eq(v, sr, 10000.0, +0.8, 0.7)
 
-    # 3. Gentle vocal compression
-    v = _soft_compressor(v, sr, thresh_db=-18.0, ratio=2.6, makeup_db=1.8)
+    # 3. 柔和光学感人声压限（保留自然起音与饱满动态）
+    v = _soft_compressor(v, sr, thresh_db=-19.0, ratio=2.2, makeup_db=1.5)
 
     # 4. Match active vocal RMS to source dry vocal RMS (+0.5 dB vocal-forward clarity)
     act_mask = ref_rms >= 0.035
@@ -489,8 +492,8 @@ def apply_studio_vocal_chain(
         cur_rms = float(np.median(v_rms_fr[act_mask])) + 1e-6
         v = v * float(np.clip(target_rms / cur_rms, 0.4, 2.8))
 
-    # 5. Subtle stereo Plate reverb & transparent soft limiter
-    v_stereo = _studio_plate_reverb(v, sr, wet=max(0.0, min(0.25, float(reverb_wet))), decay_sec=1.10, predelay_ms=22.0)
+    # 5. 温暖短板式立体声混响（220Hz..4.2kHz）与透明软限幅
+    v_stereo = _studio_plate_reverb(v, sr, wet=max(0.0, min(0.25, float(reverb_wet))), decay_sec=1.35, predelay_ms=24.0)
 
     # Pad back to exact source length if truncated by rounding
     if len(v_stereo) < len(src_dry_48k_mono):
@@ -534,22 +537,22 @@ def run_seedvc_synthesis(
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
-    diffusion_steps = max(15, min(60, int(cfg.get("seedvcDiffusionSteps", cfg.get("diffusion_steps", 35)))))
-    cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.7)))))
+    diffusion_steps = max(15, min(60, int(cfg.get("seedvcDiffusionSteps", cfg.get("diffusion_steps", 40)))))
+    cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.58)))))
     semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
-    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.10)))))
+    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.14)))))
     bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
 
     # 1. Clean user reference vocal
-    _emit_stage(progress_cb, "CLEANING_REF", 8, "正在自动优选并清洗用户参考干声（去混响/去吸气/EQ）...")
+    _emit_stage(progress_cb, "CLEANING_REF", 8, "正在自动优选并清洗用户参考干声（保留自然胸声厚度 + 去混响/去吸气）...")
     clean_ref_path = out_dir / "clean_ref.wav"
     ref_stats = prepare_clean_user_reference(
         ref_audio_path=Path(ref_vocal_path),
         out_wav_path=clean_ref_path,
         repo_root=root,
         auto_clean_ref=auto_clean_ref,
-        target_sec=14.5,
+        target_sec=18.0,
         sr=44100,
     )
 
