@@ -267,6 +267,121 @@ def repair_raspy_vowel_f0_dropouts(
     return out, {"repaired_spans": repaired_spans, "repaired_frames": repaired_frames}
 
 
+def repair_contentvec_vowel_glitches(
+    feat50: np.ndarray,
+    orig_f0_100hz: np.ndarray,
+    repaired_f0_100hz: np.ndarray,
+    rms_100hz: np.ndarray,
+) -> Tuple[np.ndarray, Dict[str, int]]:
+    """
+    修复 ContentVec 在高音长持音/撕裂呐喊元音上的两类特征异常（不触碰静音与清辅音）：
+
+    1) Pass A（空白帧坍塌修复）：长持高音时 Transformer 偶发 1~2 帧（20~40ms）坍塌成
+       静音空白向量（L2 范数骤降至正常有声中位数的 <55%），导致 RVC 声道瞬间收窄出现闷哼/低频嗡声；
+       仅在强有声元音内部（rms>=0.06 且左右均为正常有声帧）做线性插值修复。
+    2) Pass B（沙哑断崖音素锚定）：仅在已由频谱证实的 RMVPE 假掉零长段（>=60ms）内，
+       若撕裂嗓音同时导致 ContentVec 音素漂移（与紧邻清晰元音释放段余弦相似度 <0.80），
+       向清晰元音锚点做平滑融合，消除「声音突然变小发闷」的听感断层。
+    """
+    out = np.asarray(feat50, dtype=np.float32).copy()
+    n50 = len(out)
+    n100 = min(len(orig_f0_100hz), len(repaired_f0_100hz), len(rms_100hz))
+    if n50 < 5 or n100 < 10:
+        return out, {"blank_fixed": 0, "chasm_stabilized": 0}
+
+    idx0 = np.minimum(n100 - 1, np.arange(n50, dtype=np.int64) * 2)
+    idx1 = np.minimum(n100 - 1, idx0 + 1)
+    rms50 = np.maximum(rms_100hz[idx0], rms_100hz[idx1]).astype(np.float32)
+    voiced50 = (repaired_f0_100hz[idx0] > 0.0) | (repaired_f0_100hz[idx1] > 0.0)
+    norms = np.linalg.norm(out, axis=1)
+
+    loud_voiced = voiced50 & (rms50 >= 0.06)
+    if int(np.count_nonzero(loud_voiced)) < 10:
+        return out, {"blank_fixed": 0, "chasm_stabilized": 0}
+    med_norm = float(np.median(norms[loud_voiced]))
+    if med_norm <= 1e-6:
+        return out, {"blank_fixed": 0, "chasm_stabilized": 0}
+
+    # Pass A: 修复强有声元音内的 1~2 帧 ContentVec 空白坍塌
+    blank_fixed = 0
+    is_blank = loud_voiced & (norms < 0.55 * med_norm)
+    k = 1
+    while k < n50 - 1:
+        if not is_blank[k]:
+            k += 1
+            continue
+        k2 = k
+        while k2 < n50 - 1 and is_blank[k2]:
+            k2 += 1
+        if (
+            (k2 - k) <= 2
+            and loud_voiced[k - 1]
+            and loud_voiced[k2]
+            and norms[k - 1] >= 0.70 * med_norm
+            and norms[k2] >= 0.70 * med_norm
+        ):
+            for m_idx in range(k, k2):
+                frac = (m_idx - (k - 1)) / float(k2 - (k - 1))
+                out[m_idx] = (1.0 - frac) * out[k - 1] + frac * out[k2]
+                blank_fixed += 1
+        k = k2
+
+    # Pass B: 对已确认的沙哑元音假掉零长段（>=60ms）做音素锚定平滑
+    chasm_stabilized = 0
+    repaired_mask = (orig_f0_100hz[:n100] <= 0.0) & (repaired_f0_100hz[:n100] > 0.0)
+    i = 0
+    while i < n100:
+        if not repaired_mask[i]:
+            i += 1
+            continue
+        j = i
+        while j < n100 and repaired_mask[j]:
+            j += 1
+        if (j - i) >= 6:
+            a50 = i // 2
+            b50 = min(n50, (j + 1) // 2)
+            if b50 > a50:
+                post_frames = [
+                    out[p]
+                    for p in range(b50, min(n50, b50 + 5))
+                    if orig_f0_100hz[min(n100 - 1, p * 2)] > 0.0
+                    and rms50[p] >= 0.06
+                    and float(np.linalg.norm(out[p])) >= 0.70 * med_norm
+                ]
+                pre_frames = [
+                    out[p]
+                    for p in range(max(0, a50 - 4), a50)
+                    if orig_f0_100hz[min(n100 - 1, p * 2)] > 0.0
+                    and rms50[p] >= 0.06
+                    and float(np.linalg.norm(out[p])) >= 0.70 * med_norm
+                ]
+                anchor = (
+                    np.mean(post_frames, axis=0)
+                    if post_frames
+                    else (np.mean(pre_frames, axis=0) if pre_frames else None)
+                )
+                if anchor is not None:
+                    seg_mean = out[a50:b50].mean(axis=0)
+                    cos = float(
+                        np.dot(seg_mean, anchor)
+                        / (float(np.linalg.norm(seg_mean)) * float(np.linalg.norm(anchor)) + 1e-9)
+                    )
+                    if cos < 0.80:
+                        span = b50 - a50
+                        for idx_rel, k50 in enumerate(range(a50, b50)):
+                            if span <= 2:
+                                w = 0.70
+                            elif idx_rel == 0 or idx_rel == span - 1:
+                                w = 0.55
+                            else:
+                                w = 0.80
+                            out[k50] = (1.0 - w) * out[k50] + w * anchor
+                        chasm_stabilized += 1
+        i = j
+
+    return out, {"blank_fixed": blank_fixed, "chasm_stabilized": chasm_stabilized}
+
+
 def build_vocal_intervals(
     f0_100hz: np.ndarray,
     rms_100hz: np.ndarray,
@@ -607,11 +722,14 @@ def extract_vgfeat_and_intervals(
             "或确认 assets/hubert_base 与 assets/rmvpe/rmvpe.pt 完整"
         )
 
+    orig_f0_100 = full_f0_100.copy()
     full_f0_100, f0_repair_stats = repair_raspy_vowel_f0_dropouts(full_f0_100, rms_100hz, filtered16)
-    if f0_repair_stats["repaired_spans"] > 0 and progress_cb:
+    full_feat50, cv_repair_stats = repair_contentvec_vowel_glitches(full_feat50, orig_f0_100, full_f0_100, rms_100hz)
+    if (f0_repair_stats["repaired_spans"] > 0 or cv_repair_stats["blank_fixed"] > 0) and progress_cb:
         progress_cb(
-            f"RMVPE 频谱校验修复沙哑元音 F0 假掉零: {f0_repair_stats['repaired_spans']} 处 "
-            f"({f0_repair_stats['repaired_frames'] * 10} ms)",
+            f"频谱校验修复: F0 假掉零 {f0_repair_stats['repaired_spans']} 处 "
+            f"({f0_repair_stats['repaired_frames'] * 10} ms), "
+            f"ContentVec 空白坍塌 {cv_repair_stats['blank_fixed']} 帧 / 沙哑锚定 {cv_repair_stats['chasm_stabilized']} 处",
             91,
         )
 
@@ -680,6 +798,8 @@ def extract_vgfeat_and_intervals(
         "voiced_ratio": round(voiced_ratio, 4),
         "f0_repaired_spans": int(f0_repair_stats["repaired_spans"]),
         "f0_repaired_frames": int(f0_repair_stats["repaired_frames"]),
+        "cv_blank_fixed": int(cv_repair_stats["blank_fixed"]),
+        "cv_chasm_stabilized": int(cv_repair_stats["chasm_stabilized"]),
         "interval_count": len(intervals_obj["vocal_intervals"]),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
