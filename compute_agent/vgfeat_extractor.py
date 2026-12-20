@@ -157,6 +157,116 @@ def mono16_from_48k_audio(audio: np.ndarray, sr: int, target_frames_48k: Optiona
     return np.ascontiguousarray(mono16, dtype=np.float32), total_frames_48k
 
 
+def repair_raspy_vowel_f0_dropouts(
+    f0_100hz: np.ndarray,
+    rms_100hz: np.ndarray,
+    audio_16k: np.ndarray,
+    max_gap_frames: int = 60,
+    min_vowel_rms: float = 0.04,
+    min_low_band_ratio: float = 0.45,
+    max_zcr: float = 0.35,
+) -> Tuple[np.ndarray, Dict[str, int]]:
+    """
+    基于 16kHz 真实干声频谱证据，精准修复 RMVPE 在沙哑/嘶吼高音元音上的假掉零 (F0 == 0)。
+
+    声学原理：
+    - 真清辅音（s/sh/x/f/c/ch）能量集中在 2.5~8kHz，80~1800Hz 低中频占比 ≈ 0.00~0.05，过零率 ≈ 0.65~0.85；
+    - 沙哑/嘶吼元音虽然谐波粗糙导致 RMVPE 置信度跌破阈值而误报 F0=0，但其 80~1800Hz 基频/第一共振峰占比高达 0.65~0.96，过零率仅 0.12~0.32；
+    - 若不修复，RVC NSF-HiFiGAN 会在 F0=0 处把强元音切为纯白噪声激励，直接产生刺耳破音/电音断层。
+    """
+    n = min(len(f0_100hz), len(rms_100hz))
+    out = np.asarray(f0_100hz, dtype=np.float32).copy()
+    if n < 5 or len(audio_16k) < 512:
+        return out, {"repaired_spans": 0, "repaired_frames": 0}
+
+    win_len = 512
+    half_win = win_len // 2
+    win = np.hanning(win_len).astype(np.float32)
+    freqs = np.fft.rfftfreq(win_len, 1.0 / 16000.0)
+    m_low = (freqs >= 80.0) & (freqs <= 1800.0)
+    m_tot = (freqs >= 80.0) & (freqs <= 7500.0)
+
+    need_len = (n - 1) * 160 + win_len
+    pad_right = max(half_win, need_len - len(audio_16k) - half_win)
+    padded = np.pad(np.asarray(audio_16k, dtype=np.float32), (half_win, pad_right), mode="constant")
+    starts = np.arange(n, dtype=np.int64) * 160
+    frames = np.lib.stride_tricks.sliding_window_view(padded, win_len)[starts]
+
+    spec_pow = np.abs(np.fft.rfft(frames * win[None, :], axis=-1)) ** 2
+    e_tot = np.sum(spec_pow[:, m_tot], axis=-1)
+    e_low = np.sum(spec_pow[:, m_low], axis=-1)
+    low_ratio = np.where(e_tot > 1e-10, e_low / np.maximum(e_tot, 1e-10), 0.0)
+    zcr = np.mean((frames[:, :-1] * frames[:, 1:]) < 0.0, axis=-1)
+
+    is_false_uv = (
+        (out[:n] <= 0.0)
+        & (rms_100hz[:n] >= float(min_vowel_rms))
+        & (low_ratio >= float(min_low_band_ratio))
+        & (zcr <= float(max_zcr))
+    )
+
+    def _anchor_f0(lo: int, hi: int, from_right: bool) -> float:
+        lo_c = max(0, lo)
+        hi_c = min(n, hi)
+        if hi_c <= lo_c:
+            return 0.0
+        vals = [float(out[k]) for k in range(lo_c, hi_c) if out[k] > 0.0]
+        if not vals:
+            return 0.0
+        take = vals[:4] if from_right else vals[-4:]
+        return float(np.median(take))
+
+    repaired_spans = 0
+    repaired_frames = 0
+    i = 0
+    while i < n:
+        if not is_false_uv[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and is_false_uv[j]:
+            j += 1
+        gap = j - i
+        if 1 <= gap <= max_gap_frames:
+            left_hz = _anchor_f0(i - 8, i, from_right=False)
+            right_hz = _anchor_f0(j, j + 8, from_right=True)
+            if left_hz > 0.0 and right_hz > 0.0:
+                st_diff = abs(12.0 * np.log2(right_hz / left_hz))
+                if st_diff <= 7.0:
+                    log_a = float(np.log(left_hz))
+                    log_b = float(np.log(right_hz))
+                    fracs = np.arange(1, gap + 1, dtype=np.float64) / float(gap + 1)
+                    out[i:j] = np.exp(log_a + fracs * (log_b - log_a)).astype(np.float32)
+                else:
+                    # 某一侧边缘存在倍频毛刺时，按更宽局部乐句中位音高择优锚定
+                    phrase_vals = [
+                        float(out[k])
+                        for k in range(max(0, i - 40), min(n, j + 40))
+                        if out[k] > 0.0
+                    ]
+                    if phrase_vals:
+                        p_med = float(np.median(phrase_vals))
+                        d_left = abs(12.0 * np.log2(left_hz / p_med))
+                        d_right = abs(12.0 * np.log2(right_hz / p_med))
+                        anchor = left_hz if d_left <= d_right else right_hz
+                    else:
+                        anchor = min(left_hz, right_hz)
+                    out[i:j] = float(anchor)
+                repaired_spans += 1
+                repaired_frames += gap
+            elif right_hz > 0.0 and gap <= 25:
+                out[i:j] = float(right_hz)
+                repaired_spans += 1
+                repaired_frames += gap
+            elif left_hz > 0.0 and gap <= 25:
+                out[i:j] = float(left_hz)
+                repaired_spans += 1
+                repaired_frames += gap
+        i = j
+
+    return out, {"repaired_spans": repaired_spans, "repaired_frames": repaired_frames}
+
+
 def build_vocal_intervals(
     f0_100hz: np.ndarray,
     rms_100hz: np.ndarray,
@@ -497,6 +607,14 @@ def extract_vgfeat_and_intervals(
             "或确认 assets/hubert_base 与 assets/rmvpe/rmvpe.pt 完整"
         )
 
+    full_f0_100, f0_repair_stats = repair_raspy_vowel_f0_dropouts(full_f0_100, rms_100hz, filtered16)
+    if f0_repair_stats["repaired_spans"] > 0 and progress_cb:
+        progress_cb(
+            f"RMVPE 频谱校验修复沙哑元音 F0 假掉零: {f0_repair_stats['repaired_spans']} 处 "
+            f"({f0_repair_stats['repaired_frames'] * 10} ms)",
+            91,
+        )
+
     voiced_frames = int(np.count_nonzero(full_f0_100 > 0.0))
     voiced_ratio = voiced_frames / float(max(1, n_f0_total))
     if voiced_frames < 20 or voiced_ratio < 0.005:
@@ -560,6 +678,8 @@ def extract_vgfeat_and_intervals(
         "n_f0_100hz": int(n_f0_total),
         "voiced_frames": voiced_frames,
         "voiced_ratio": round(voiced_ratio, 4),
+        "f0_repaired_spans": int(f0_repair_stats["repaired_spans"]),
+        "f0_repaired_frames": int(f0_repair_stats["repaired_frames"]),
         "interval_count": len(intervals_obj["vocal_intervals"]),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
