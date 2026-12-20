@@ -20,6 +20,7 @@ import sys
 import time
 import types
 import warnings
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -116,7 +117,10 @@ def check_seedvc_models_status(repo_root: Path) -> Dict[str, Any]:
 
     deps_ok = True
     missing_deps: List[str] = []
-    for mod_name in ("torch", "torchaudio", "librosa", "transformers", "einops", "munch", "soundfile", "scipy", "yaml"):
+    for mod_name in (
+        "torch", "torchaudio", "librosa", "transformers", "einops",
+        "munch", "soundfile", "scipy", "yaml", "dac", "huggingface_hub",
+    ):
         try:
             __import__(mod_name)
         except Exception:
@@ -746,7 +750,12 @@ def run_seedvc_synthesis(
             is_last = processed + max_source_window >= total_frames
             cat_cond = torch.cat([prompt_cond, chunk_cond], dim=1)
 
-            with torch.amp.autocast("cuda", enabled=use_half, dtype=torch.float16) if use_half else torch.no_grad():
+            amp_ctx = (
+                torch.cuda.amp.autocast(enabled=True, dtype=torch.float16)
+                if use_half
+                else nullcontext()
+            )
+            with amp_ctx:
                 vc_target = model.cfm.inference(
                     cat_cond,
                     torch.LongTensor([cat_cond.size(1)]).to(device),
@@ -759,13 +768,14 @@ def run_seedvc_synthesis(
             vc_target = vc_target[:, :, mel2.size(-1) :]
             vc_wave = bigvgan_model(vc_target.float()).squeeze()[None, :]
 
+            step_frames = max(1, int(vc_target.size(2)) - overlap_frame_len)
             if processed == 0:
                 if is_last:
                     chunks.append(vc_wave[0].cpu().numpy())
                     break
                 chunks.append(vc_wave[0, :-overlap_wave_len].cpu().numpy())
                 prev_chunk = vc_wave[0, -overlap_wave_len:]
-                processed += vc_target.size(2) - overlap_frame_len
+                processed += step_frames
             elif is_last:
                 assert prev_chunk is not None
                 chunks.append(_crossfade(prev_chunk.cpu().numpy(), vc_wave[0].cpu().numpy(), overlap_wave_len))
@@ -774,7 +784,7 @@ def run_seedvc_synthesis(
                 assert prev_chunk is not None
                 chunks.append(_crossfade(prev_chunk.cpu().numpy(), vc_wave[0, :-overlap_wave_len].cpu().numpy(), overlap_wave_len))
                 prev_chunk = vc_wave[0, -overlap_wave_len:]
-                processed += vc_target.size(2) - overlap_frame_len
+                processed += step_frames
 
         wave_44k = np.concatenate(chunks).astype(np.float32)
 

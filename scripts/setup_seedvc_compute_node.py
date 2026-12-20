@@ -94,6 +94,8 @@ RMVPE_SPEC = (
 
 LIGHTWEIGHT_DEPS = [
     ("docstring_parser", "docstring-parser"),
+    ("dac", "descript-audio-codec"),
+    ("huggingface_hub", "huggingface-hub"),
     ("munch", "munch"),
     ("einops", "einops"),
     ("transformers", "transformers"),
