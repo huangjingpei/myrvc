@@ -248,7 +248,7 @@ def _soft_compressor(
 def _studio_plate_reverb(
     mono: np.ndarray,
     sr: int,
-    wet: float = 0.14,
+    wet: float = 0.0,
     decay_sec: float = 1.35,
     predelay_ms: float = 24.0,
 ) -> np.ndarray:
@@ -439,7 +439,7 @@ def apply_studio_vocal_chain(
     vocal_48k_mono: np.ndarray,
     src_dry_48k_mono: np.ndarray,
     sr: int = 48000,
-    reverb_wet: float = 0.14,
+    reverb_wet: float = 0.0,
 ) -> np.ndarray:
     """
     温暖圆润取向的录音棚级离线母带人声链，输出 48kHz 立体声 float32（作为 CLOUD_BAKED 的 baked_vocal 轨，
@@ -541,7 +541,7 @@ def run_seedvc_synthesis(
     cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.58)))))
     semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
-    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.14)))))
+    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.0)))))
     bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
 
     # 1. Clean user reference vocal
