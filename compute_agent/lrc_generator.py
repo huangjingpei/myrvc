@@ -1105,10 +1105,15 @@ def list_local_asr_models(repo_root: Path) -> List[str]:
 def _has_openai_whisper_pkg() -> bool:
     try:
         import importlib.util
-        if importlib.util.find_spec("whisper") is None:
+        spec = importlib.util.find_spec("whisper")
+        if spec is None or not spec.origin:
             return False
-        import whisper  # type: ignore[import-not-found]
-        return callable(getattr(whisper, "load_model", None))
+        # 纯文件静态检查，避免在 Compute Agent 主进程 /api/v1/health 轮询时 import whisper/torch 导致常驻内存暴涨
+        try:
+            src_head = Path(spec.origin).read_text(encoding="utf-8", errors="ignore")[:4096]
+            return "load_model" in src_head
+        except Exception:
+            return True
     except Exception:
         return False
 

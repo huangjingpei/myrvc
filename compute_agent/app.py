@@ -453,7 +453,7 @@ def create_app(
             except OSError:
                 pass
 
-        max_bundle_mb = max(50, int(os.environ.get("VG_AGENT_MAX_SYNTH_BUNDLE_MB", "400")))
+        max_bundle_mb = max(50, int(os.environ.get("VG_AGENT_MAX_SYNTH_BUNDLE_MB", "800")))
         max_bundle_bytes = max_bundle_mb * 1024 * 1024
         written = 0
         try:

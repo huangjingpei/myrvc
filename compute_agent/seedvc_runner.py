@@ -360,30 +360,36 @@ class SeedVcJobRunner:
                     self._active_proc = proc
 
                 assert proc.stdout is not None
-                for raw_line in iter(proc.stdout.readline, b""):
-                    log_f.write(raw_line)
-                    log_f.flush()
-                    if time.monotonic() - t0 > timeout_sec:
-                        terminate_process_tree(proc)
-                        raise TimeoutError(f"Seed-VC 合成子进程超时 ({timeout_sec}s)")
-                    if self._is_cancelled():
-                        terminate_process_tree(proc)
-                        raise InterruptedError("任务已被管理员取消")
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    m = SYNTH_STAGE_RE.match(line)
-                    if m:
-                        st_name = m.group(1).upper()
-                        pct = max(0, min(99, int(m.group(2))))
-                        msg = m.group(3).strip()
-                        if st_name in ("CLEANING_REF", "SYNTHESIZING", "MASTERING"):
-                            stage = st_name
-                            self._update_job(
-                                job_id,
-                                status=st_name,
-                                progress_pct=pct,
-                                stage_message=msg,
-                                log_tail=_tail_text(log_path, 4000),
-                            )
+                try:
+                    for raw_line in iter(proc.stdout.readline, b""):
+                        log_f.write(raw_line)
+                        log_f.flush()
+                        if time.monotonic() - t0 > timeout_sec:
+                            terminate_process_tree(proc)
+                            raise TimeoutError(f"Seed-VC 合成子进程超时 ({timeout_sec}s)")
+                        if self._is_cancelled():
+                            terminate_process_tree(proc)
+                            raise InterruptedError("任务已被管理员取消")
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        m = SYNTH_STAGE_RE.match(line)
+                        if m:
+                            st_name = m.group(1).upper()
+                            pct = max(0, min(99, int(m.group(2))))
+                            msg = m.group(3).strip()
+                            if st_name in ("CLEANING_REF", "SYNTHESIZING", "MASTERING"):
+                                stage = st_name
+                                self._update_job(
+                                    job_id,
+                                    status=st_name,
+                                    progress_pct=pct,
+                                    stage_message=msg,
+                                    log_tail=_tail_text(log_path, 4000),
+                                )
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
 
                 rc = proc.wait()
 

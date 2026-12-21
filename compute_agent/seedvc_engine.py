@@ -115,6 +115,8 @@ def check_seedvc_models_status(repo_root: Path) -> Dict[str, Any]:
     if rmvpe is None:
         missing.append("assets/rmvpe/rmvpe.pt")
 
+    import importlib.util
+
     deps_ok = True
     missing_deps: List[str] = []
     for mod_name in (
@@ -122,7 +124,9 @@ def check_seedvc_models_status(repo_root: Path) -> Dict[str, Any]:
         "munch", "soundfile", "scipy", "yaml", "dac", "huggingface_hub",
     ):
         try:
-            __import__(mod_name)
+            if importlib.util.find_spec(mod_name) is None:
+                deps_ok = False
+                missing_deps.append(mod_name)
         except Exception:
             deps_ok = False
             missing_deps.append(mod_name)
