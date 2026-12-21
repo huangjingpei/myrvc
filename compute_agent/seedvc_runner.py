@@ -162,6 +162,8 @@ class SeedVcJobRunner:
         local_ft_ckpt_path: Optional[Path] = None,
         dry_vocal_url: Optional[str] = None,
         ref_vocal_url: Optional[str] = None,
+        ft_ckpt_url: Optional[str] = None,
+        ft_ckpt_sha256: Optional[str] = None,
         dry_ext: str = ".mp3",
         ref_ext: str = ".wav",
         allow_overlap: bool = True,
@@ -208,6 +210,8 @@ class SeedVcJobRunner:
                 local_ft_ckpt_path,
                 dry_vocal_url,
                 ref_vocal_url,
+                ft_ckpt_url,
+                ft_ckpt_sha256,
                 dry_ext,
                 ref_ext,
                 dict(synthesis_config or {}),
@@ -275,6 +279,8 @@ class SeedVcJobRunner:
         local_ft_ckpt_path: Optional[Path],
         dry_vocal_url: Optional[str],
         ref_vocal_url: Optional[str],
+        ft_ckpt_url: Optional[str],
+        ft_ckpt_sha256: Optional[str],
         dry_ext: str,
         ref_ext: str,
         synthesis_config: Dict[str, Any],
@@ -313,6 +319,26 @@ class SeedVcJobRunner:
                 download_source_url_streaming(
                     ref_vocal_url, local_ref_path, max_bytes=max_audio_bytes, cancel_check=self._is_cancelled
                 )
+
+            # 按 SHA-256 优先命中算力机本地微调权重缓存；未命中时若下发了 R2 预签名 URL 则直拉并写入缓存
+            clean_ft_sha = (ft_ckpt_sha256 or "").strip().lower()
+            ft_cache_dir = self.repo_root / "assets" / "seedvc_ft_cache"
+            if local_ft_ckpt_path is None and re.match(r"^[a-f0-9]{64}$", clean_ft_sha):
+                cached = ft_cache_dir / f"{clean_ft_sha}.pth"
+                if cached.is_file() and cached.stat().st_size > 1024:
+                    local_ft_ckpt_path = cached
+                elif ft_ckpt_url:
+                    stage = "DOWNLOADING"
+                    self._update_job(job_id, status="DOWNLOADING", progress_pct=7, stage_message="正在从云存储直拉用户 Seed-VC 专属微调权重并缓存...")
+                    ft_cache_dir.mkdir(parents=True, exist_ok=True)
+                    max_ft_bytes = max(500, int(os.environ.get("VG_AGENT_MAX_FT_MB", "900"))) * 1024 * 1024
+                    download_source_url_streaming(
+                        ft_ckpt_url, cached, max_bytes=max_ft_bytes, timeout_sec=300, cancel_check=self._is_cancelled
+                    )
+                    if sha256_file(cached) != clean_ft_sha:
+                        cached.unlink(missing_ok=True)
+                        raise RuntimeError("云存储拉取的 Seed-VC 微调权重 SHA-256 校验失败")
+                    local_ft_ckpt_path = cached
 
             if self._is_cancelled():
                 raise InterruptedError("任务已被管理员取消")

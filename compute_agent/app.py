@@ -24,6 +24,7 @@ MAX_JOB_SPEC_HEADER_LEN = 65536
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.requests import ClientDisconnect
 
 from compute_agent.auth import AgentAuthConfig, HmacVerifier
 from compute_agent.cache_cleaner import (
@@ -119,6 +120,13 @@ def create_app(
         )
         m_models = check_media_models_status(root)
         s_models = check_seedvc_models_status(root)
+        ft_cache_dir = root / "assets" / "seedvc_ft_cache"
+        cached_ft_shas: List[str] = []
+        if ft_cache_dir.is_dir():
+            for p in ft_cache_dir.glob("*.pth"):
+                stem = p.stem.lower()
+                if len(stem) == 64 and p.stat().st_size > 1024:
+                    cached_ft_shas.append(stem)
         return {
             "status": "BUSY" if runner.is_busy() else "ONLINE",
             "active_job_id": runner.active_job_id(),
@@ -133,6 +141,7 @@ def create_app(
             "active_synth_keys": sorted(active_synth),
             "seedvc_models": s_models,
             "seedvc_ready": s_models["ready"],
+            "cached_ft_sha256s": sorted(cached_ft_shas),
             "enable_webui": webui_mgr.enabled,
             "webui_running": webui_mgr.is_running(),
             "webui_port": webui_mgr.webui_port,
@@ -423,7 +432,9 @@ def create_app(
 
         dry_url = str(spec.get("dry_vocal_url") or "").strip() or None
         ref_url = str(spec.get("ref_vocal_url") or "").strip() or None
-        for u in (dry_url, ref_url):
+        ft_url = str(spec.get("ft_ckpt_url") or "").strip() or None
+        ft_sha = str(spec.get("ft_ckpt_sha256") or "").strip().lower() or None
+        for u in (dry_url, ref_url, ft_url):
             if u:
                 try:
                     validate_safe_source_url(u)
@@ -496,9 +507,26 @@ def create_app(
                             with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
                                 shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
                             local_ft = dest
+                            # 顺手写入算力机本地 SHA-256 缓存，后续该用户所有歌曲直接免上传命中
+                            try:
+                                from compute_agent.job_runner import sha256_file as _sha256_file
+                                actual_sha = _sha256_file(dest)
+                                cache_dir = root / "assets" / "seedvc_ft_cache"
+                                cache_dir.mkdir(parents=True, exist_ok=True)
+                                cache_path = cache_dir / f"{actual_sha}.pth"
+                                if not cache_path.is_file():
+                                    tmp_c = cache_dir / f"{actual_sha}.pth.tmp"
+                                    shutil.copy2(dest, tmp_c)
+                                    tmp_c.replace(cache_path)
+                            except Exception:
+                                pass
                 bundle_path.unlink(missing_ok=True)
             else:
                 bundle_path.unlink(missing_ok=True)
+        except ClientDisconnect:
+            _cleanup_synth_upload()
+            print(f"[WARN][Synth] Client disconnected while uploading bundle for {job_key} ({written // (1024 * 1024)} MB received)", file=sys.stderr, flush=True)
+            raise HTTPException(status_code=499, detail="Client disconnected during upload")
         except BaseException:
             _cleanup_synth_upload()
             raise
@@ -529,6 +557,8 @@ def create_app(
                 local_ft_ckpt_path=local_ft,
                 dry_vocal_url=dry_url,
                 ref_vocal_url=ref_url,
+                ft_ckpt_url=ft_url,
+                ft_ckpt_sha256=ft_sha,
                 dry_ext=dry_ext,
                 ref_ext=ref_ext,
                 allow_overlap=allow_overlap,

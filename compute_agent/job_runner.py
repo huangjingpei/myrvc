@@ -653,10 +653,23 @@ class TrainingJobRunner:
         if not ft_pth.is_file() or ft_pth.stat().st_size < 1024:
             raise FileNotFoundError("Seed-VC 专属微调完成但缺少 seedvc_ft.pth")
 
+        ft_sha = sha256_file(ft_pth)
+        # 同步缓存至算力机本地按 SHA-256 寻址的微调权重池，后续合成该用户任意歌曲直接本地命中，免重复上传 380MB
+        try:
+            ft_cache_dir = self.repo_root / "assets" / "seedvc_ft_cache"
+            ft_cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_dest = ft_cache_dir / f"{ft_sha}.pth"
+            if not cache_dest.is_file():
+                tmp_copy = ft_cache_dir / f"{ft_sha}.pth.tmp"
+                shutil.copy2(ft_pth, tmp_copy)
+                tmp_copy.replace(cache_dest)
+        except Exception:
+            pass
+
         out_arts: Dict[str, Any] = {
             "seedvc_ft_pth": {
                 "filename": "seedvc_ft.pth",
-                "sha256": sha256_file(ft_pth),
+                "sha256": ft_sha,
                 "size_bytes": ft_pth.stat().st_size,
                 "download_path": f"/api/v1/jobs/{job_id}/artifacts/seedvc_ft.pth",
             }
