@@ -23,6 +23,7 @@ from compute_agent.seedvc_engine import (
     check_seedvc_models_status,
     select_best_reference_window,
 )
+from compute_agent.seedvc_trainer import prepare_finetune_dataset
 
 
 def _hmac_headers(secret: str, method: str, path: str, body: bytes = b"", stream: bool = False) -> dict:
@@ -124,6 +125,34 @@ class SeedVcComputeAgentTest(unittest.TestCase):
                     os.environ.pop("VG_AGENT_MIN_FREE_GB", None)
                 else:
                     os.environ["VG_AGENT_MIN_FREE_GB"] = prev_min_free
+
+    def test_finetune_dataset_slicer_and_artifact_allowlist(self) -> None:
+        import soundfile as sf
+        from compute_agent.job_runner import TrainingJobRunner
+
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            sr = 44100
+            t = np.arange(sr * 15, dtype=np.float32) / sr
+            sig = (0.15 * np.sin(2 * np.pi * 220 * t) + 0.05 * np.sin(2 * np.pi * 660 * t)).astype(np.float32)
+            # Insert a 1s pause in the middle
+            sig[sr * 7 : sr * 8] = 0.0
+            in_wav = root / "user_dry.wav"
+            sf.write(str(in_wav), sig, sr, subtype="PCM_16")
+
+            ds_dir = root / "ds"
+            stats = prepare_finetune_dataset(in_wav, ds_dir, root, sr=sr)
+            self.assertGreaterEqual(stats["clips_count"], 2)
+            self.assertGreater(stats["total_speech_sec"], 8.0)
+
+            runner = TrainingJobRunner(root, python_exe="python")
+            exp_dir = root / "exports" / "u4_vm13_j1"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            (exp_dir / "seedvc_ft.pth").write_bytes(b"ft-weights")
+            runner._jobs["abcdef1234567890"] = {"remote_job_id": "abcdef1234567890", "exp_name": "u4_vm13_j1"}
+            p = runner.get_artifact_path("abcdef1234567890", "seedvc_ft.pth")
+            self.assertIsNotNone(p)
+            self.assertEqual(p.name, "seedvc_ft.pth")
 
 
 if __name__ == "__main__":

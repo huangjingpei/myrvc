@@ -83,6 +83,24 @@ MODEL_BUNDLES: List[Tuple[str, str, str, int]] = [
         "campplus_cn_common.bin",
         20_000_000,
     ),
+    (
+        "openvoice/checkpoint.pth",
+        "myshell-ai/OpenVoiceV2",
+        "converter/checkpoint.pth",
+        100_000_000,
+    ),
+    (
+        "openvoice/config.json",
+        "myshell-ai/OpenVoiceV2",
+        "converter/config.json",
+        200,
+    ),
+    (
+        "openvoice/se_db.pt",
+        "Plachta/Seed-VC",
+        "se_db.pt",
+        500_000,
+    ),
 ]
 
 RMVPE_SPEC = (

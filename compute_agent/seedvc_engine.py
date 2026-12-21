@@ -352,13 +352,14 @@ def prepare_clean_user_reference(
     out_wav_path: Path,
     repo_root: Path,
     auto_clean_ref: bool = True,
+    apply_dereverb: bool = False,
     target_sec: float = 18.0,
     sr: int = 44100,
 ) -> Dict[str, Any]:
     """
-    自动清洗用户干声（保持本人自然胸声厚度，绝不做提前削低频/拉高频导致模型学偏）：
+    自动清洗用户干声（保持本人自然胸声厚度与鼻腔共鸣，绝不做破坏性去混响或削低频导致音色趋同）：
       1) 自动优选胸声与中频最饱满、无削波的 24s 片段；
-      2) 若算力机已安装 Mel-Band-RoFormer 去混响权重，先做一次温和去房间混响；
+      2) 仅当显式开启 apply_dereverb=True 且算力机已安装 Mel-Band-RoFormer 时才做去混响；
       3) 仅做 70Hz 柔和高通去除极低频轰鸣（完整保留 150-300Hz 本人胸声圆润感）；
       4) librosa.effects.split(top_db=28) 去除长呼吸与环境底噪间隙，平缓淡入淡出拼接至 ~18s；
       5) 归一化至 -17.5 dBFS RMS（峰值不超 -1.5 dBFS）。
@@ -373,16 +374,16 @@ def prepare_clean_user_reference(
 
     dereverb_applied = False
     if auto_clean_ref:
-        try:
-            from compute_agent.roformer_separator import check_roformer_models_status, run_single_roformer_dereverb
+        if apply_dereverb:
+            try:
+                from compute_agent.roformer_separator import check_roformer_models_status, run_single_roformer_dereverb
 
-            rf_status = check_roformer_models_status(repo_root)
-            if rf_status.get("files_ready"):
-                seg = run_single_roformer_dereverb(seg, sr=sr, repo_root=repo_root, mode="less_aggressive")
-                dereverb_applied = True
-        except Exception:
-            # RoFormer dereverb helper is optional; HPF + silence trim still gives clean studio ref
-            dereverb_applied = False
+                rf_status = check_roformer_models_status(repo_root)
+                if rf_status.get("files_ready"):
+                    seg = run_single_roformer_dereverb(seg, sr=sr, repo_root=repo_root, mode="less_aggressive")
+                    dereverb_applied = True
+            except Exception:
+                dereverb_applied = False
 
         # 仅去除 70Hz 以下极低频近讲轰鸣，完整保留本人胸声温暖厚度，避免与成品母带二次叠加削薄
         sos_hp = butter(4, 70.0, btype="highpass", fs=sr, output="sos")
@@ -541,17 +542,20 @@ def run_seedvc_synthesis(
     cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.58)))))
     semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
+    apply_dereverb = bool(cfg.get("seedvcRefDereverb", cfg.get("ref_dereverb", False)))
+    auto_octave_f0 = bool(cfg.get("seedvcAutoF0Adjust", cfg.get("auto_f0_adjust", False)))
     reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.0)))))
     bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
 
     # 1. Clean user reference vocal
-    _emit_stage(progress_cb, "CLEANING_REF", 8, "正在自动优选并清洗用户参考干声（保留自然胸声厚度 + 去混响/去吸气）...")
+    _emit_stage(progress_cb, "CLEANING_REF", 8, "正在自动优选并清洗用户参考干声（保留自然胸声厚度与个人共鸣）...")
     clean_ref_path = out_dir / "clean_ref.wav"
     ref_stats = prepare_clean_user_reference(
         ref_audio_path=Path(ref_vocal_path),
         out_wav_path=clean_ref_path,
         repo_root=root,
         auto_clean_ref=auto_clean_ref,
+        apply_dereverb=apply_dereverb,
         target_sec=18.0,
         sr=44100,
     )
@@ -718,8 +722,19 @@ def run_seedvc_synthesis(
             filt16 = src_16k_np
         f0_alt_rep, rep_stats = repair_raspy_vowel_f0_dropouts(f0_alt_raw, rms_100, filt16)
 
-        if semi_shift != 0:
-            f0_alt_rep = np.where(f0_alt_rep > 1.0, f0_alt_rep * (2.0 ** (semi_shift / 12.0)), 0.0).astype(np.float32)
+        effective_semi_shift = semi_shift
+        if auto_octave_f0 and semi_shift == 0:
+            v_ori = f0_ori_np[f0_ori_np > 30.0]
+            v_alt = f0_alt_rep[f0_alt_rep > 30.0]
+            if len(v_ori) > 20 and len(v_alt) > 20:
+                gap_semi = 12.0 * float(np.log2(float(np.median(v_ori)) / float(np.median(v_alt))))
+                # 仅在跨性别/音域差超过 8 半音时做整八度对齐（±12），保证与原伴奏 100% 同调不跑调
+                if gap_semi >= 8.0:
+                    effective_semi_shift = 12
+                elif gap_semi <= -8.0:
+                    effective_semi_shift = -12
+        if effective_semi_shift != 0:
+            f0_alt_rep = np.where(f0_alt_rep > 1.0, f0_alt_rep * (2.0 ** (effective_semi_shift / 12.0)), 0.0).astype(np.float32)
 
         F0_ori = torch.from_numpy(f0_ori_np).to(device)[None]
         F0_alt = torch.from_numpy(f0_alt_rep).to(device)[None]

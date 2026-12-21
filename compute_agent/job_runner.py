@@ -23,6 +23,7 @@ from compute_agent.webui_manager import terminate_process_tree
 SR_MAP = {"32k": 32000, "40k": 40000, "48k": 48000}
 # 同时兼容英文与 zh_CN 日志（"Train Epoch: 5"、"====> 轮次：25"、"训练轮次：25 [100%]"）
 EPOCH_RE = re.compile(r"(?:Train\s+Epoch|Epoch|训练轮次|轮次)\s*[:：=]?\s*(\d+)", re.IGNORECASE)
+SEEDVC_FT_STAGE_RE = re.compile(r"^\[SEEDVC_FT_STAGE\]\s+([A-Z_]+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(.*)$")
 
 
 def _env_timeout(name: str, default_sec: int, min_sec: int = 60) -> int:
@@ -197,7 +198,7 @@ class TrainingJobRunner:
         return None
 
     def get_artifact_path(self, job_id: str, filename: str) -> Optional[Path]:
-        if filename not in ("generator.onnx", "manifest.json"):
+        if filename not in ("generator.onnx", "manifest.json", "seedvc_ft.pth", "seedvc_ft_meta.json"):
             return None
         job = self.get_job(job_id)
         if not job:
@@ -555,15 +556,157 @@ class TrainingJobRunner:
                 f"（原始错误：{last_line}）"
             )
 
+    def _run_seedvc_finetune(
+        self,
+        job_id: str,
+        exp_name: str,
+        sample_audio_path: Path,
+        export_dir: Path,
+        tc: Dict[str, Any],
+        pct_lo: int,
+        pct_hi: int,
+        timeout_sec: int,
+    ) -> Dict[str, Any]:
+        """在独立子进程中执行 Seed-VC 44.1kHz Singing DiT 专属音色微调，产出 seedvc_ft.pth。"""
+        export_dir.mkdir(parents=True, exist_ok=True)
+        ft_log = export_dir / "seedvc_ft.log"
+        ft_log.write_text("", encoding="utf-8")
+
+        ft_cfg = {
+            "seedvcFtSteps": _clamp_int(tc.get("seedvcFtSteps", tc.get("seedvc_ft_steps", 250)), 250, 50, 1000),
+            "seedvcFtBatchSize": _clamp_int(tc.get("seedvcFtBatchSize", tc.get("seedvc_ft_batch_size", 2)), 2, 1, 8),
+            "seedvcFtLr": float(tc.get("seedvcFtLr", tc.get("seedvc_ft_lr", 1e-5))),
+        }
+        cmd = [
+            self.python_exe,
+            "-u",
+            "-m",
+            "compute_agent.seedvc_trainer_cli",
+            "--input-audio", str(sample_audio_path),
+            "--out-dir", str(export_dir),
+            "--repo-root", str(self.repo_root),
+            "--config-json", json.dumps(ft_cfg, ensure_ascii=False),
+        ]
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
+
+        t0 = time.monotonic()
+        with ft_log.open("wb") as log_f:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.repo_root),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            assign_child_to_kill_on_close(proc)
+            with self._lock:
+                self._active_procs = [proc]
+            assert proc.stdout is not None
+            for raw_line in iter(proc.stdout.readline, b""):
+                log_f.write(raw_line)
+                log_f.flush()
+                if time.monotonic() - t0 > timeout_sec:
+                    terminate_process_tree(proc)
+                    raise TimeoutError(f"Seed-VC 专属微调超时 ({timeout_sec}s)")
+                if self._is_cancelled():
+                    terminate_process_tree(proc)
+                    raise InterruptedError("任务已被管理员取消")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                m = SEEDVC_FT_STAGE_RE.match(line)
+                if m:
+                    raw_pct = max(0, min(100, int(m.group(2))))
+                    cur_step = int(m.group(3))
+                    tot_step = int(m.group(4))
+                    msg = m.group(5).strip()
+                    mapped_pct = pct_lo + int((pct_hi - pct_lo) * (raw_pct / 100.0))
+                    self._update_job(
+                        job_id,
+                        status="TRAINING",
+                        progress_pct=min(pct_hi, mapped_pct),
+                        current_epoch=cur_step,
+                        total_epoch=tot_step,
+                        stage_message=msg,
+                        log_tail=_tail_text(ft_log, 4000),
+                    )
+            rc = proc.wait()
+
+        with self._lock:
+            self._active_procs = []
+
+        if self._is_cancelled():
+            raise InterruptedError("任务已被管理员取消")
+        if rc != 0:
+            tail = _tail_text(ft_log, 2000)
+            raise RuntimeError(f"Seed-VC 专属微调子进程退出码 {rc}: {tail[-400:]}")
+
+        ft_pth = export_dir / "seedvc_ft.pth"
+        ft_meta = export_dir / "seedvc_ft_meta.json"
+        if not ft_pth.is_file() or ft_pth.stat().st_size < 1024:
+            raise FileNotFoundError("Seed-VC 专属微调完成但缺少 seedvc_ft.pth")
+
+        out_arts: Dict[str, Any] = {
+            "seedvc_ft_pth": {
+                "filename": "seedvc_ft.pth",
+                "sha256": sha256_file(ft_pth),
+                "size_bytes": ft_pth.stat().st_size,
+                "download_path": f"/api/v1/jobs/{job_id}/artifacts/seedvc_ft.pth",
+            }
+        }
+        if ft_meta.is_file():
+            out_arts["seedvc_ft_meta"] = {
+                "filename": "seedvc_ft_meta.json",
+                "sha256": sha256_file(ft_meta),
+                "size_bytes": ft_meta.stat().st_size,
+                "download_path": f"/api/v1/jobs/{job_id}/artifacts/seedvc_ft_meta.json",
+            }
+        return out_arts
+
     def _run_job_thread(self, job_id: str, sample_audio_path: Path) -> None:
         stage = "PREPROCESSING"
         try:
-            self._preflight_check_onnx_deps()
             job = self.get_job(job_id)
             assert job is not None
             exp_name = job["exp_name"]
             tc = job["train_config"] or {}
             oc = job["onnx_config"] or {}
+            train_mode = str(tc.get("trainMode", tc.get("train_mode", "rvc_only"))).strip().lower()
+            if train_mode not in ("rvc_only", "seedvc_only", "rvc_and_seedvc"):
+                train_mode = "rvc_only"
+
+            if train_mode == "seedvc_only":
+                stage = "TRAINING"
+                t_ft = _env_timeout("VG_AGENT_STAGE_TIMEOUT_SEEDVC_FT", 7200)
+                export_dir = self.exports_dir / exp_name
+                self._update_job(
+                    job_id,
+                    status="TRAINING",
+                    stage_message="正在启动 Seed-VC 专属音色微调任务...",
+                    progress_pct=5,
+                )
+                ft_artifacts = self._run_seedvc_finetune(
+                    job_id=job_id,
+                    exp_name=exp_name,
+                    sample_audio_path=sample_audio_path,
+                    export_dir=export_dir,
+                    tc=tc,
+                    pct_lo=6,
+                    pct_hi=94,
+                    timeout_sec=t_ft,
+                )
+                self._update_job(
+                    job_id,
+                    status="READY_FOR_DOWNLOAD",
+                    stage_message="Seed-VC 专属音色微调完成，等待业务后台拉取落盘",
+                    progress_pct=96,
+                    artifacts=ft_artifacts,
+                    finished_at=int(time.time()),
+                )
+                return
+
+            self._preflight_check_onnx_deps()
 
             sr = str(tc.get("sampleRate", tc.get("sample_rate", "40k"))).lower()
             if sr not in SR_MAP:
@@ -823,10 +966,35 @@ class TrainingJobRunner:
                     "download_path": f"/api/v1/jobs/{job_id}/artifacts/manifest.json",
                 },
             }
+            if train_mode == "rvc_and_seedvc":
+                stage = "TRAINING"
+                t_ft = _env_timeout("VG_AGENT_STAGE_TIMEOUT_SEEDVC_FT", 7200)
+                self._update_job(
+                    job_id,
+                    status="TRAINING",
+                    stage_message="RVC 模型导出完成，继续执行 Seed-VC 专属音色微调...",
+                    progress_pct=88,
+                )
+                ft_artifacts = self._run_seedvc_finetune(
+                    job_id=job_id,
+                    exp_name=exp_name,
+                    sample_audio_path=sample_audio_path,
+                    export_dir=export_dir,
+                    tc=tc,
+                    pct_lo=88,
+                    pct_hi=95,
+                    timeout_sec=t_ft,
+                )
+                artifacts.update(ft_artifacts)
+
             self._update_job(
                 job_id,
                 status="READY_FOR_DOWNLOAD",
-                stage_message="训练与 FP32 ONNX 导出完成，等待业务后台拉取落盘",
+                stage_message=(
+                    "RVC FP32 ONNX 与 Seed-VC 专属微调权重均已导出完成，等待业务后台拉取落盘"
+                    if train_mode == "rvc_and_seedvc"
+                    else "训练与 FP32 ONNX 导出完成，等待业务后台拉取落盘"
+                ),
                 progress_pct=96,
                 artifacts=artifacts,
                 finished_at=int(time.time()),
