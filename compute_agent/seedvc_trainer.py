@@ -43,7 +43,9 @@ if "torch.utils.tensorboard" not in sys.modules:
 
 from compute_agent.seedvc_engine import (
     REQUIRED_SEEDVC_FILES,
+    _frame_harmonicity_and_f0_fast,
     _load_audio_mono,
+    _normalize_active_rms,
     _normalize_for_analysis,
     _soft_limit,
     check_seedvc_models_status,
@@ -125,6 +127,11 @@ def prepare_finetune_dataset(
         seg = raw[s0:e0].copy()
         if len(seg) < int(sr * 0.35):
             continue
+        # 剔除孤立非谐波吸气声、吸鼻涕、喷麦杂音，防止污染专属音色微调集
+        h_seg, _, _ = _frame_harmonicity_and_f0_fast(seg, sr, hop_ms=30.0, win_ms=40.0)
+        if len(h_seg) > 0:
+            if float(np.percentile(h_seg, 80)) < 0.46 or (len(seg) < int(sr * 0.85) and float(np.mean(h_seg >= 0.48)) < 0.25):
+                continue
         if len(seg) > 2 * fade:
             seg[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
             seg[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
@@ -148,9 +155,10 @@ def prepare_finetune_dataset(
         if not clips:
             clips = [raw[: min(len(raw), max_len)].copy()]
 
-    # 过滤掉明显挤嗓/鸭叫高鼻音切片（450-1100Hz > 58% 且 120-420Hz < 22%），保留至少一半高质量片段
+    # 过滤掉明显挤嗓/鸭叫高鼻音切片，且当录音中存在充足真实歌唱（>=45s）时优先使用歌唱切片而非平调朗读
     if len(clips) > 6:
-        scored_clips: List[Tuple[float, np.ndarray]] = []
+        scored_clips: List[Tuple[float, bool, np.ndarray]] = []
+        singing_sec = 0.0
         for c in clips:
             sub = c[::2]
             spec = np.abs(np.fft.rfft(sub * np.hanning(len(sub)))) ** 2
@@ -158,11 +166,41 @@ def prepare_finetune_dataset(
             tot = float(np.sum(spec[freqs >= 80.0])) + 1e-12
             chest = float(np.sum(spec[(freqs >= 120.0) & (freqs <= 420.0)])) / tot
             honk = float(np.sum(spec[(freqs >= 450.0) & (freqs <= 1100.0)])) / tot
-            is_strained = honk > 0.58 and chest < 0.22
-            scored_clips.append((0.0 if is_strained else (chest - max(0.0, honk - 0.50)), c))
-        clean_clips = [c for s, c in scored_clips if s > 0.0]
-        if len(clean_clips) >= max(4, len(clips) // 3):
-            clips = clean_clips
+            is_strained = honk > 0.56 and chest < 0.24
+            h_c, f0_c, _ = _frame_harmonicity_and_f0_fast(c, sr, hop_ms=40.0, win_ms=50.0)
+            voiced_c = (h_c >= 0.50) & (f0_c >= 75.0)
+            sustained = 0
+            run = 0
+            prev_f = 0.0
+            for vf, fv in zip(voiced_c, f0_c):
+                if vf:
+                    if prev_f > 0.0 and abs(12.0 * np.log2(float(fv) / prev_f)) <= 1.8:
+                        run += 1
+                    else:
+                        if run >= 6:
+                            sustained += run
+                        run = 1
+                    prev_f = float(fv)
+                else:
+                    if run >= 6:
+                        sustained += run
+                    run = 0
+                    prev_f = 0.0
+            if run >= 6:
+                sustained += run
+            sustained_r = sustained / float(max(1, len(h_c)))
+            is_singing = (not is_strained) and sustained_r >= 0.35
+            if is_singing:
+                singing_sec += len(c) / float(sr)
+            score = 0.0 if is_strained else (chest + sustained_r - max(0.0, honk - 0.48))
+            scored_clips.append((score, is_singing, c))
+
+        if singing_sec >= 45.0:
+            clips = [c for _, is_s, c in scored_clips if is_s]
+        else:
+            clean_clips = [c for s, _, c in scored_clips if s > 0.0]
+            if len(clean_clips) >= max(4, len(clips) // 3):
+                clips = clean_clips
 
     if len(clips) > max_total_clips:
         # 均匀抽样覆盖整段 5~20 分钟录音，而非只取前几分钟
@@ -171,14 +209,12 @@ def prepare_finetune_dataset(
 
     saved_count = 0
     total_sec = 0.0
-    target_rms = 10.0 ** (-18.0 / 20.0)
 
     for idx, c in enumerate(clips):
         rms = float(np.sqrt(np.mean(c ** 2))) + 1e-8
         if rms < 0.002:
             continue
-        c = c * (target_rms / rms)
-        c = _soft_limit(c, knee=0.75, ceil=0.84)
+        c = _normalize_active_rms(c, sr=sr, target_dbfs=-18.0, knee=0.74, ceil=0.86)
         out_wav = dataset_dir / f"clip_{idx:04d}.wav"
         sf.write(str(out_wav), c.astype(np.float32), sr, subtype="PCM_16")
         saved_count += 1

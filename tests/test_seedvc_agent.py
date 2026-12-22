@@ -19,9 +19,14 @@ from compute_agent.app import create_app
 from compute_agent.auth import AgentAuthConfig, compute_signature
 from compute_agent.cache_cleaner import CacheCleaner, validate_managed_synth_key
 from compute_agent.seedvc_engine import (
+    _crossfade,
+    _plan_silence_aware_chunks,
     apply_studio_vocal_chain,
     check_seedvc_models_status,
+    prepare_clean_user_reference,
+    sanitize_singing_f0,
     select_best_reference_window,
+    select_best_reference_window_with_meta,
 )
 from compute_agent.seedvc_trainer import prepare_finetune_dataset
 
@@ -153,6 +158,118 @@ class SeedVcComputeAgentTest(unittest.TestCase):
             p = runner.get_artifact_path("abcdef1234567890", "seedvc_ft.pth")
             self.assertIsNotNone(p)
             self.assertEqual(p.name, "seedvc_ft.pth")
+
+    def test_singing_ref_selector_quiet_and_breath_rejection(self) -> None:
+        import soundfile as sf
+
+        sr = 44100
+        # 50s synthetic quiet (-44 dB) recording:
+        #   0..24s: pure sustained warm singing at 220Hz + harmonics (scale 0.006 -> -44dB!)
+        #  24..50s: choppy unpitched white-noise / sniff bursts
+        t24 = np.arange(sr * 24, dtype=np.float32) / sr
+        singing = (
+            0.006 * np.sin(2 * np.pi * 220 * t24)
+            + 0.003 * np.sin(2 * np.pi * 440 * t24)
+            + 0.0015 * np.sin(2 * np.pi * 660 * t24)
+            + 0.0008 * np.sin(2 * np.pi * 2600 * t24)
+        ).astype(np.float32)
+        rng = np.random.default_rng(7)
+        noise_seg = (0.012 * rng.standard_normal(sr * 26)).astype(np.float32)
+        full = np.concatenate([singing, noise_seg])
+
+        seg, meta = select_best_reference_window_with_meta(full, sr=sr, window_sec=20.0)
+        self.assertEqual(len(seg), sr * 20)
+        self.assertLessEqual(meta["start_sec"], 6.0)
+        self.assertEqual(meta["mode"], "singing")
+
+        # Test prepare_clean_user_reference drops isolated noise/sniff burst & normalizes to ~-18 dBFS
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            t12 = np.arange(sr * 12, dtype=np.float32) / sr
+            phrase = (0.008 * np.sin(2 * np.pi * 240 * t12) + 0.003 * np.sin(2 * np.pi * 480 * t12)).astype(np.float32)
+            sniff = (0.015 * rng.standard_normal(int(sr * 0.45))).astype(np.float32)
+            gap = np.zeros(int(sr * 0.4), dtype=np.float32)
+            sample = np.concatenate([sniff, gap, phrase, gap, sniff])
+            in_wav = root / "raw.wav"
+            out_wav = root / "clean.wav"
+            sf.write(str(in_wav), sample, sr, subtype="PCM_16")
+            stats = prepare_clean_user_reference(
+                in_wav, out_wav, root, auto_clean_ref=True, ref_dereverb=False, target_sec=14.0, sr=sr
+            )
+            self.assertTrue(out_wav.is_file())
+            self.assertGreaterEqual(stats["dropped_nonharmonic"], 2)
+            self.assertGreater(stats["rms_db"], -22.0)
+            self.assertLess(stats["rms_db"], -15.5)
+
+    def test_sanitize_singing_f0_and_zero_drift_chunk_stitcher(self) -> None:
+        # 1. Build 200-frame F0 with steady vibrato (~200Hz +-5Hz), 2-frame octave spike, and weak breath-tail squeak
+        f0 = np.zeros(200, dtype=np.float32)
+        rms = np.zeros(200, dtype=np.float32)
+        t = np.arange(100, dtype=np.float32)
+        f0[20:120] = 200.0 + 5.0 * np.sin(2 * np.pi * t / 18.0)  # real natural vibrato
+        rms[20:120] = 0.18
+        # Inject isolated 2-frame octave spike inside voiced note
+        f0[60:62] = 410.0
+        # Inject weak low-energy breath-tail squeak (+12 semitones at rms=0.01)
+        f0[120:128] = 395.0
+        rms[120:128] = 0.01
+
+        clean_f0, stats = sanitize_singing_f0(f0, rms)
+        self.assertEqual(stats["tail_glitches_zeroed"], 8)
+        self.assertEqual(stats["spike_frames_repaired"], 2)
+        self.assertTrue(np.all(clean_f0[120:128] == 0.0))
+        self.assertLess(abs(float(clean_f0[60]) - 200.0), 15.0)
+        # Vibrato outside the glitch must remain untouched
+        self.assertAlmostEqual(float(clean_f0[40]), float(f0[40]), places=3)
+
+        # 2. Zero-drift overlap-discard chunk stitcher check across 10+ chunks
+        total_frames = 10000
+        hop_length = 512
+        max_chunk = 1200
+        overlap = 120
+        rms_fr = np.ones(total_frames, dtype=np.float32) * 0.15
+        for p in range(900, total_frames, 950):
+            rms_fr[p : p + 30] = 0.0001  # inter-phrase silences
+        plan = _plan_silence_aware_chunks(total_frames, max_chunk, overlap, rms_fr)
+        self.assertGreater(len(plan), 5)
+
+        # Simulate chunk stitching with synthetic wave = linear ramp (verifies exact sample alignment & 0 drift!)
+        full_ref = np.linspace(-0.5, 0.5, total_frames * hop_length, dtype=np.float32)
+        xfade_len = 4096
+        assembled = []
+        prev_tail = None
+        for idx, (c_st, c_ed, k_st, k_ed) in enumerate(plan, start=1):
+            self.assertLessEqual(c_ed - c_st, max_chunk)
+            chunk_wave = full_ref[c_st * hop_length : c_ed * hop_length].copy()
+            s_st = k_st * hop_length
+            s_ed = len(chunk_wave) if idx == len(plan) else min(len(chunk_wave), k_ed * hop_length)
+            seg = chunk_wave[s_st:s_ed].copy()
+            if prev_tail is not None and len(prev_tail) > 0:
+                blend = min(len(prev_tail), len(seg))
+                seg = _crossfade(prev_tail[:blend], seg, blend)
+            assembled.append(seg)
+            prev_tail = chunk_wave[s_ed : min(len(chunk_wave), s_ed + xfade_len)].copy() if idx < len(plan) else None
+        stitched = np.concatenate(assembled)
+        self.assertEqual(len(stitched), len(full_ref))
+        self.assertLess(float(np.max(np.abs(stitched - full_ref))), 1e-5)
+
+    def test_mastering_chain_quiet_and_hot_headroom(self) -> None:
+        sr = 48000
+        t = np.arange(sr * 3, dtype=np.float32) / sr
+        # Quiet 1989 ballad vocal (-30 dB): must NOT be chopped by silence gate
+        quiet_dry = (0.03 * np.sin(2 * np.pi * 260 * t)).astype(np.float32)
+        raw_vc = (0.12 * np.sin(2 * np.pi * 260 * t)).astype(np.float32)
+        out_q = apply_studio_vocal_chain(raw_vc, quiet_dry, sr=sr, reverb_wet=0.08)
+        q_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_q ** 2))) + 1e-9)
+        self.assertGreater(q_rms_db, -36.0)
+        self.assertLess(q_rms_db, -26.0)
+
+        # Hot loudness-war song (-8 dB active): must be safely capped below -12 dB RMS & peak <= 0.96
+        hot_dry = (0.55 * np.sin(2 * np.pi * 280 * t)).astype(np.float32)
+        out_h = apply_studio_vocal_chain(raw_vc, hot_dry, sr=sr, reverb_wet=0.08)
+        h_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_h ** 2))) + 1e-9)
+        self.assertLess(h_rms_db, -12.0)
+        self.assertLessEqual(float(np.max(np.abs(out_h))), 0.96)
 
 
 if __name__ == "__main__":
