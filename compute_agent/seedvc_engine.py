@@ -313,42 +313,84 @@ def _crossfade(chunk1: np.ndarray, chunk2: np.ndarray, overlap: int) -> np.ndarr
     return chunk2
 
 
+def _normalize_for_analysis(audio: np.ndarray) -> np.ndarray:
+    """将任意录音量（哪怕手机轻录 -45 dB）统一归一化到标准分析电平，避免绝对阈值误杀轻声温暖片段。"""
+    x = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    p995 = float(np.percentile(np.abs(x), 99.5)) if len(x) > 0 else 0.0
+    if p995 < 1e-6:
+        return x
+    # 将 99.5 分位峰值归一到 0.50（约 -6 dBFS），完整保留动态且不放大纯静音底噪
+    scale = min(50.0, 0.50 / p995)
+    return np.clip(x * scale, -1.0, 1.0).astype(np.float32)
+
+
 def select_best_reference_window(audio_44k: np.ndarray, sr: int = 44100, window_sec: float = 20.0) -> np.ndarray:
     """
-    从用户 5~20 分钟原始干声中自动挑选语音最饱满、最连贯、无削波的 20s 窗口，
-    供后续去静音/去混响后截取出最佳 14~16s Seed-VC 参考声纹。
+    从用户 5~20 分钟原始干声中自动挑选【音色最温暖圆润、胸声饱满、不挤嗓不鸭叫、无削波】的 20s 窗口：
+      - 先按相对电平归一化后再算语音活跃度，彻底修复手机轻录（-45 dB）时绝对阈值误杀温暖中低音段的问题；
+      - 显式奖励 120-420Hz 自然胸声厚度，强力惩罚 450-1100Hz 挤嗓/鼻音/鸭叫集中段与高频尖刺段；
+      - 不再盲目追求“最大声”，避免挑中用户硬挤高音喊唱的紧绷片段。
     """
     win_len = int(sr * window_sec)
     if len(audio_44k) <= win_len:
         return audio_44k.astype(np.float32)
 
+    raw = np.nan_to_num(audio_44k, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    norm = _normalize_for_analysis(raw)
+
+    # 先基于整轨归一化电平计算自适应语音活跃阈值
+    fr_len = max(1, sr // 10)  # 100ms
+    total_fr = len(norm) // fr_len
+    all_fr_rms = np.sqrt(np.mean(norm[: total_fr * fr_len].reshape(total_fr, fr_len) ** 2, axis=1))
+    voiced_rms = all_fr_rms[all_fr_rms > 1e-4]
+    if len(voiced_rms) == 0:
+        return raw[:win_len].astype(np.float32)
+    active_thresh = max(0.015, 0.22 * float(np.percentile(voiced_rms, 75)))
+
     hop = int(sr * 2.0)  # 2 秒步进扫描
     best_score = -1e9
     best_start = 0
-    for start in range(0, len(audio_44k) - win_len + 1, hop):
-        seg = audio_44k[start : start + win_len]
-        peak = float(np.max(np.abs(seg)))
-        if peak < 0.015:
+    for start in range(0, len(norm) - win_len + 1, hop):
+        seg = norm[start : start + win_len]
+        raw_seg = raw[start : start + win_len]
+        if float(np.max(np.abs(seg))) < active_thresh:
             continue
-        # 100ms 帧能量分布：高有效语音占比 + 中等偏上清晰响度 + 惩罚削波
-        fr_len = sr // 10
+
         n_fr = len(seg) // fr_len
         fr_rms = np.sqrt(np.mean(seg[: n_fr * fr_len].reshape(n_fr, fr_len) ** 2, axis=1))
-        active_ratio = float(np.mean(fr_rms > 0.018))
-        med_rms = float(np.median(fr_rms[fr_rms > 0.018])) if active_ratio > 0.1 else 0.0
-        clip_ratio = float(np.mean(np.abs(seg) > 0.97))
-        # 优先挑选 150-2800Hz 胸声与中频都饱满圆润的歌唱段落，避免偏尖偏细的朗读片段
-        spec = np.abs(np.fft.rfft(seg[::2] * np.hanning(len(seg[::2])))) ** 2
-        freqs = np.fft.rfftfreq(len(seg[::2]), 2.0 / sr)
-        total_e = float(np.sum(spec)) + 1e-12
-        warm_body_ratio = float(np.sum(spec[(freqs >= 150.0) & (freqs <= 2800.0)])) / total_e
-        harsh_ratio = float(np.sum(spec[(freqs >= 4500.0) & (freqs <= 9000.0)])) / total_e
-        score = active_ratio * 2.2 + min(med_rms * 4.0, 1.0) + warm_body_ratio * 1.6 - harsh_ratio * 1.2 - clip_ratio * 10.0
+        active_ratio = float(np.mean(fr_rms > active_thresh))
+        if active_ratio < 0.20:
+            continue
+
+        # 真实数字削波只在原始轨上判定
+        clip_ratio = float(np.mean(np.abs(raw_seg) > 0.97))
+
+        # 声学共振峰分频段评分：奖励自然胸声(120-420Hz)，严惩挤嗓鸭叫区(450-1100Hz > 48%)
+        sub = seg[::2]
+        spec = np.abs(np.fft.rfft(sub * np.hanning(len(sub)))) ** 2
+        freqs = np.fft.rfftfreq(len(sub), 2.0 / sr)
+        # 忽略 80Hz 以下近讲风声/环境低频噪声
+        valid_mask = freqs >= 80.0
+        total_e = float(np.sum(spec[valid_mask])) + 1e-12
+        chest_ratio = float(np.sum(spec[(freqs >= 120.0) & (freqs <= 420.0)])) / total_e
+        honk_ratio = float(np.sum(spec[(freqs >= 450.0) & (freqs <= 1100.0)])) / total_e
+        clarity_ratio = float(np.sum(spec[(freqs >= 1100.0) & (freqs <= 3500.0)])) / total_e
+        harsh_ratio = float(np.sum(spec[(freqs >= 4500.0) & (freqs <= 9500.0)])) / total_e
+
+        # 有效语音占比达 0.60~0.85 即满分（不鼓励无停顿硬喊）
+        activity_score = min(active_ratio, 0.85) * 2.2
+        # 胸声饱满奖励（理想区间 0.25~0.50），过薄(<0.22)额外惩罚
+        chest_score = min(chest_ratio, 0.48) * 3.8 - max(0.0, 0.22 - chest_ratio) * 4.0
+        # 鼻音/挤嗓/鸭叫惩罚（450-1100Hz 超过 48% 时指数级拉低分数）
+        honk_penalty = max(0.0, honk_ratio - 0.48) * 5.0
+        # 温和清晰度奖励 + 刺耳高频惩罚
+        clarity_score = min(clarity_ratio, 0.22) * 1.4
+        score = activity_score + chest_score + clarity_score - honk_penalty - harsh_ratio * 2.0 - clip_ratio * 12.0
         if score > best_score:
             best_score = score
             best_start = start
 
-    return audio_44k[best_start : best_start + win_len].astype(np.float32)
+    return raw[best_start : best_start + win_len].astype(np.float32)
 
 
 def prepare_clean_user_reference(
@@ -361,12 +403,11 @@ def prepare_clean_user_reference(
     sr: int = 44100,
 ) -> Dict[str, Any]:
     """
-    自动清洗用户干声（保持本人自然胸声厚度与鼻腔共鸣，绝不做破坏性去混响或削低频导致音色趋同）：
-      1) 自动优选胸声与中频最饱满、无削波的 24s 片段；
+    自动清洗用户干声（保持本人自然胸声厚度与圆润连贯 phrasing，绝不硬切字/绝不选挤嗓段）：
+      1) 先做 70Hz 柔和高通去除极低频轰鸣，再按自适应电平选出胸声最温暖、最松弛、无鸭叫挤嗓的 20s 片段；
       2) 仅当显式开启 apply_dereverb=True 且算力机已安装 Mel-Band-RoFormer 时才做去混响；
-      3) 仅做 70Hz 柔和高通去除极低频轰鸣（完整保留 150-300Hz 本人胸声圆润感）；
-      4) librosa.effects.split(top_db=28) 去除长呼吸与环境底噪间隙，平缓淡入淡出拼接至 ~18s；
-      5) 归一化至 -17.5 dBFS RMS（峰值不超 -1.5 dBFS）。
+      3) 仅裁掉 >0.65s 的超长死静音与头尾空白（top_db=34 + 150ms 保护边界），完整保留自然呼吸与字间连贯性；
+      4) 温和防尖峰归一至 -17.5 dBFS RMS（峰值上限 -1.5 dBFS），避免偶发口水/爆破音把整体参考电平压得过低。
     """
     import librosa
     import soundfile as sf
@@ -374,36 +415,48 @@ def prepare_clean_user_reference(
 
     raw = _load_audio_mono(ref_audio_path, sr, repo_root)
     raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    seg = select_best_reference_window(raw, sr=sr, window_sec=24.0)
+
+    if auto_clean_ref and len(raw) > 32:
+        # 先在选段前去除 70Hz 以下极低频近讲轰鸣/DC，防止低频风声干扰窗口评分
+        sos_hp = butter(4, 70.0, btype="highpass", fs=sr, output="sos")
+        raw = sosfiltfilt(sos_hp, raw.astype(np.float64)).astype(np.float32)
+
+    seg = select_best_reference_window(raw, sr=sr, window_sec=min(22.0, max(target_sec + 2.0, 20.0)))
 
     dereverb_applied = False
-    if auto_clean_ref:
-        if apply_dereverb:
-            try:
-                from compute_agent.roformer_separator import check_roformer_models_status, run_single_roformer_dereverb
+    if auto_clean_ref and apply_dereverb:
+        try:
+            from compute_agent.roformer_separator import check_roformer_models_status, run_single_roformer_dereverb
 
-                rf_status = check_roformer_models_status(repo_root)
-                if rf_status.get("files_ready"):
-                    seg = run_single_roformer_dereverb(seg, sr=sr, repo_root=repo_root, mode="less_aggressive")
-                    dereverb_applied = True
-            except Exception:
-                dereverb_applied = False
+            rf_status = check_roformer_models_status(repo_root)
+            if rf_status.get("files_ready"):
+                seg = run_single_roformer_dereverb(seg, sr=sr, repo_root=repo_root, mode="less_aggressive")
+                dereverb_applied = True
+        except Exception:
+            dereverb_applied = False
 
-        # 仅去除 70Hz 以下极低频近讲轰鸣，完整保留本人胸声温暖厚度，避免与成品母带二次叠加削薄
-        sos_hp = butter(4, 70.0, btype="highpass", fs=sr, output="sos")
-        seg = sosfiltfilt(sos_hp, seg.astype(np.float64)).astype(np.float32)
+    # 先对选出的窗口做初步归一化，再温和裁剪超长死静音（保留 <0.65s 的自然换气与停顿，绝不在字中硬切）
+    seg_rms = float(np.sqrt(np.mean(seg ** 2))) + 1e-8
+    seg = (seg * (10.0 ** (-18.0 / 20.0) / seg_rms)).astype(np.float32)
 
-    # Strip long silence / breath gaps while preserving crisp 15ms fades
-    intervals = librosa.effects.split(seg, top_db=28, frame_length=2048, hop_length=512)
-    pieces: List[np.ndarray] = []
-    fade = int(sr * 0.015)
-    pad = int(sr * 0.06)
-    max_samples = int(sr * target_sec)
-    total = 0
+    intervals = librosa.effects.split(seg, top_db=34, frame_length=2048, hop_length=512)
+    merged_intervals: List[Tuple[int, int]] = []
+    min_gap_samples = int(sr * 0.65)
+    pad = int(sr * 0.14)
     for st, ed in intervals:
         s0 = max(0, int(st) - pad)
         e0 = min(len(seg), int(ed) + pad)
-        if e0 - s0 < int(sr * 0.18):
+        if merged_intervals and s0 - merged_intervals[-1][1] <= min_gap_samples:
+            merged_intervals[-1] = (merged_intervals[-1][0], max(merged_intervals[-1][1], e0))
+        else:
+            merged_intervals.append((s0, e0))
+
+    pieces: List[np.ndarray] = []
+    fade = int(sr * 0.030)
+    max_samples = int(sr * target_sec)
+    total = 0
+    for s0, e0 in merged_intervals:
+        if e0 - s0 < int(sr * 0.35):
             continue
         chunk = seg[s0:e0].copy()
         if len(chunk) > 2 * fade:
@@ -417,17 +470,16 @@ def prepare_clean_user_reference(
     clean = np.concatenate(pieces) if pieces else seg
     if len(clean) > max_samples:
         clean = clean[:max_samples]
+        if len(clean) > fade:
+            clean[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
     elif len(clean) < int(sr * 3.0):
         clean = seg[: min(len(seg), max_samples)]
 
-    # Normalize to -17.5 dBFS RMS with -1.5 dBFS peak ceiling
+    # 归一化至 -17.5 dBFS RMS，对偶发单点瞬态尖峰先做温和软限幅（-1.5 dBFS），避免尖峰拖低整段有效响度
     rms = float(np.sqrt(np.mean(clean ** 2))) + 1e-8
     target_rms = 10.0 ** (-17.5 / 20.0)
     clean = clean * (target_rms / rms)
-    peak = float(np.max(np.abs(clean))) + 1e-8
-    max_peak = 10.0 ** (-1.5 / 20.0)
-    if peak > max_peak:
-        clean = clean * (max_peak / peak)
+    clean = _soft_limit(clean, knee=0.72, ceil=0.84)
 
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out_wav_path), clean.astype(np.float32), sr, subtype="PCM_16")
@@ -477,34 +529,35 @@ def apply_studio_vocal_chain(
     v = (v * g_full).astype(np.float32)
 
     # 2. 温暖圆润录音棚 EQ：75Hz 柔和高通 + +1.5dB@180Hz 胸声圆润 + -0.8dB@380Hz 轻去箱声
-    #    + +1.0dB@2.8kHz 温和清晰度 + -1.2dB@5.5kHz 柔化数码尖刺 + +0.8dB@10kHz 丝滑空气感
+    #    + +0.8dB@2.8kHz 温和清晰度 + -1.4dB@5.5kHz 柔化数码尖刺 + +0.8dB@10kHz 丝滑空气感
     sos_hp = butter(4, 75.0, btype="highpass", fs=sr, output="sos")
     v = sosfiltfilt(sos_hp, v.astype(np.float64)).astype(np.float32)
     v = _peaking_eq(v, sr, 180.0, +1.5, 0.9)
     v = _peaking_eq(v, sr, 380.0, -0.8, 1.2)
-    v = _peaking_eq(v, sr, 2800.0, +1.0, 0.9)
-    v = _peaking_eq(v, sr, 5500.0, -1.2, 1.4)
+    v = _peaking_eq(v, sr, 2800.0, +0.8, 0.9)
+    v = _peaking_eq(v, sr, 5500.0, -1.4, 1.4)
     v = _high_shelf_eq(v, sr, 10000.0, +0.8, 0.7)
 
     # 3. 柔和光学感人声压限（保留自然起音与饱满动态）
-    v = _soft_compressor(v, sr, thresh_db=-19.0, ratio=2.2, makeup_db=1.5)
+    v = _soft_compressor(v, sr, thresh_db=-19.0, ratio=2.0, makeup_db=1.2)
 
-    # 4. Match active vocal RMS to source dry vocal RMS (+0.5 dB vocal-forward clarity)
+    # 4. 匹配原唱有效响度，并封顶在 -14.5 dBFS 避免过热母带把人声顶进限幅饱和削波区
     act_mask = ref_rms >= 0.035
     if int(np.count_nonzero(act_mask)) > 20:
         v_rms_fr = np.sqrt(np.mean(v[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
-        target_rms = float(np.median(ref_rms[act_mask])) * (10.0 ** (0.5 / 20.0))
+        max_safe_rms = 10.0 ** (-14.5 / 20.0)
+        target_rms = min(float(np.median(ref_rms[act_mask])), max_safe_rms)
         cur_rms = float(np.median(v_rms_fr[act_mask])) + 1e-6
-        v = v * float(np.clip(target_rms / cur_rms, 0.4, 2.8))
+        v = v * float(np.clip(target_rms / cur_rms, 0.4, 2.5))
 
-    # 5. 温暖短板式立体声混响（220Hz..4.2kHz）与透明软限幅
+    # 5. 温暖短板式立体声混响（220Hz..4.2kHz）与留足 -1.5 dBFS 真峰值余量的透明软限幅（防 MP3 编码间样本削波）
     v_stereo = _studio_plate_reverb(v, sr, wet=max(0.0, min(0.25, float(reverb_wet))), decay_sec=1.35, predelay_ms=24.0)
 
     # Pad back to exact source length if truncated by rounding
     if len(v_stereo) < len(src_dry_48k_mono):
         pad_len = len(src_dry_48k_mono) - len(v_stereo)
         v_stereo = np.vstack([v_stereo, np.zeros((pad_len, 2), dtype=np.float32)])
-    return _soft_limit(v_stereo)
+    return _soft_limit(v_stereo, knee=0.76, ceil=0.84)
 
 
 def run_seedvc_synthesis(
@@ -542,13 +595,13 @@ def run_seedvc_synthesis(
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
-    diffusion_steps = max(15, min(60, int(cfg.get("seedvcDiffusionSteps", cfg.get("diffusion_steps", 40)))))
-    cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.58)))))
+    diffusion_steps = max(15, min(60, int(cfg.get("seedvcDiffusionSteps", cfg.get("diffusion_steps", 45)))))
+    cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.52)))))
     semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
     apply_dereverb = bool(cfg.get("seedvcRefDereverb", cfg.get("ref_dereverb", False)))
     auto_octave_f0 = bool(cfg.get("seedvcAutoF0Adjust", cfg.get("auto_f0_adjust", False)))
-    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.0)))))
+    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.08)))))
     bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
 
     # 1. Clean user reference vocal
@@ -645,7 +698,10 @@ def run_seedvc_synthesis(
     @torch.no_grad()
     def semantic_fn(waves_16k: torch.Tensor) -> torch.Tensor:
         ori_inputs = whisper_fe(
-            [waves_16k.squeeze(0).cpu().numpy()], return_tensors="pt", return_attention_mask=True
+            [waves_16k.squeeze(0).cpu().numpy()],
+            return_tensors="pt",
+            return_attention_mask=True,
+            sampling_rate=16000,
         )
         ori_feat = whisper_model._mask_input_features(
             ori_inputs.input_features, attention_mask=ori_inputs.attention_mask

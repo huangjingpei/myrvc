@@ -57,13 +57,26 @@ class SeedVcComputeAgentTest(unittest.TestCase):
         self.assertEqual(len(selected), sr * 10)
         self.assertGreater(float(np.sqrt(np.mean(selected ** 2))), 0.08)
 
-        # Studio mastering chain preserves exact 48kHz stereo frame length and has no NaN/Inf
+        # Studio mastering chain preserves exact 48kHz stereo frame length and keeps MP3-safe headroom (<= 0.85)
         t48 = np.arange(48000 * 2, dtype=np.float32) / 48000.0
         vocal = (0.15 * np.sin(2 * np.pi * 330 * t48)).astype(np.float32)
         out = apply_studio_vocal_chain(vocal, vocal, sr=48000, reverb_wet=0.10)
         self.assertEqual(out.shape, (48000 * 2, 2))
         self.assertTrue(np.all(np.isfinite(out)))
-        self.assertLessEqual(float(np.max(np.abs(out))), 0.99)
+        self.assertLessEqual(float(np.max(np.abs(out))), 0.86)
+
+        # Quiet recording (-45 dB): warm chest segment (220Hz) must beat loud honky/pinched segment (750Hz)
+        t12 = np.arange(sr * 12, dtype=np.float32) / sr
+        warm_quiet = (0.006 * np.sin(2 * np.pi * 220 * t12) + 0.002 * np.sin(2 * np.pi * 660 * t12)).astype(np.float32)
+        honky_loud = (0.025 * np.sin(2 * np.pi * 750 * t12)).astype(np.float32)
+        combo = np.concatenate([warm_quiet, honky_loud])
+        picked = select_best_reference_window(combo, sr=sr, window_sec=10.0)
+        # Spectrum of picked window should be dominated by 120-420Hz (warm chest), not 750Hz (honky)
+        spec = np.abs(np.fft.rfft(picked * np.hanning(len(picked)))) ** 2
+        freqs = np.fft.rfftfreq(len(picked), 1.0 / sr)
+        chest = float(np.sum(spec[(freqs >= 120.0) & (freqs <= 420.0)]))
+        honk = float(np.sum(spec[(freqs >= 450.0) & (freqs <= 1100.0)]))
+        self.assertGreater(chest, honk)
 
     def test_cache_cleaner_synth_jobs(self) -> None:
         with TemporaryDirectory() as td:

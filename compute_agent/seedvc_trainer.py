@@ -44,6 +44,8 @@ if "torch.utils.tensorboard" not in sys.modules:
 from compute_agent.seedvc_engine import (
     REQUIRED_SEEDVC_FILES,
     _load_audio_mono,
+    _normalize_for_analysis,
+    _soft_limit,
     check_seedvc_models_status,
 )
 
@@ -86,12 +88,15 @@ def prepare_finetune_dataset(
     sos_hp = butter(4, 70.0, btype="highpass", fs=sr, output="sos")
     raw = sosfiltfilt(sos_hp, raw.astype(np.float64)).astype(np.float32)
 
-    intervals = librosa.effects.split(raw, top_db=28, frame_length=2048, hop_length=512)
+    # 先按自适应电平预归一化，彻底修复手机轻录（-45 dB）时大量温暖片段被误丢弃的问题
+    raw = _normalize_for_analysis(raw)
+
+    intervals = librosa.effects.split(raw, top_db=30, frame_length=2048, hop_length=512)
     min_len = int(sr * min_clip_sec)
     target_len = int(sr * target_clip_sec)
     max_len = int(sr * max_clip_sec)
-    pad = int(sr * 0.08)
-    fade = int(sr * 0.015)
+    pad = int(sr * 0.12)
+    fade = int(sr * 0.020)
 
     clips: List[np.ndarray] = []
     buf: List[np.ndarray] = []
@@ -151,16 +156,13 @@ def prepare_finetune_dataset(
     saved_count = 0
     total_sec = 0.0
     target_rms = 10.0 ** (-18.0 / 20.0)
-    max_peak = 10.0 ** (-1.5 / 20.0)
 
     for idx, c in enumerate(clips):
         rms = float(np.sqrt(np.mean(c ** 2))) + 1e-8
         if rms < 0.002:
             continue
         c = c * (target_rms / rms)
-        peak = float(np.max(np.abs(c))) + 1e-8
-        if peak > max_peak:
-            c = c * (max_peak / peak)
+        c = _soft_limit(c, knee=0.75, ceil=0.84)
         out_wav = dataset_dir / f"clip_{idx:04d}.wav"
         sf.write(str(out_wav), c.astype(np.float32), sr, subtype="PCM_16")
         saved_count += 1
@@ -178,46 +180,21 @@ def prepare_finetune_dataset(
 
 def _formant_warp_perturb_batch(waves_16k: "torch.Tensor") -> "torch.Tensor":
     """
-    轻量离线声纹扰动兜底（当算力机暂未下载 OpenVoiceV2 资产时使用）：
-    对每条 16kHz 语音做随机共振峰频谱拉伸（0.86~1.16）与随机音色倾斜，
-    打破 Whisper 语义特征中的原说话人声道特征，避免 DiT 训练期发生源音色捷径过拟合。
+    相位无损的轻量声纹扰动兜底（仅当算力机缺失 OpenVoiceV2 资产时使用）：
+    使用零相位失真的多频段参数均衡随机扰动模拟不同声道共振峰倾斜，绝不破坏 STFT 相位，
+    彻底杜绝相位错位导致的电音/机器声。
     """
     import torch
-    import torch.nn.functional as F
+    import torchaudio.functional as AF
 
-    B, T = waves_16k.shape
+    B = waves_16k.shape[0]
     out = torch.empty_like(waves_16k)
-    n_fft = 1024
-    hop = 256
-    win = torch.hann_window(n_fft, device=waves_16k.device)
     for b in range(B):
         w = waves_16k[b]
-        stft = torch.stft(w, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=win, return_complex=True)
-        mag = torch.abs(stft)  # [F, N]
-        phase = torch.angle(stft)
-        F_bins, N_fr = mag.shape
-        scale = random.uniform(0.86, 1.16)
-        if abs(scale - 1.0) < 0.04:
-            scale = 1.12 if random.random() < 0.5 else 0.89
-        # 按比例重采样频率轴实现共振峰平移，保持时间与基频节奏不变
-        new_F = max(16, int(round(F_bins * scale)))
-        warped = F.interpolate(
-            mag.unsqueeze(0).unsqueeze(0),
-            size=(new_F, N_fr),
-            mode="bilinear",
-            align_corners=False,
-        ).squeeze(0).squeeze(0)
-        if new_F >= F_bins:
-            warped_mag = warped[:F_bins, :]
-        else:
-            warped_mag = torch.zeros_like(mag)
-            warped_mag[:new_F, :] = warped
-        # 温和高频斜率扰动
-        tilt = torch.linspace(1.0, random.uniform(0.75, 1.25), F_bins, device=waves_16k.device).unsqueeze(1)
-        warped_mag = warped_mag * tilt
-        spec_new = torch.polar(warped_mag, phase)
-        rec = torch.istft(spec_new, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=win, length=T)
-        out[b] = rec
+        w = AF.equalizer_biquad(w, 16000, center_freq=random.uniform(220.0, 450.0), gain=random.uniform(-6.0, 6.0), Q=1.1)
+        w = AF.equalizer_biquad(w, 16000, center_freq=random.uniform(700.0, 1400.0), gain=random.uniform(-6.0, 6.0), Q=1.2)
+        w = AF.equalizer_biquad(w, 16000, center_freq=random.uniform(2200.0, 3800.0), gain=random.uniform(-5.0, 5.0), Q=1.2)
+        out[b] = torch.clamp(w, -0.98, 0.98)
     return out
 
 
@@ -255,9 +232,9 @@ def run_seedvc_finetune(
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
-    max_steps = max(50, min(1000, int(cfg.get("seedvcFtSteps", cfg.get("max_steps", 250)))))
+    max_steps = max(50, min(1000, int(cfg.get("seedvcFtSteps", cfg.get("max_steps", 200)))))
     batch_size = max(1, min(8, int(cfg.get("seedvcFtBatchSize", cfg.get("batch_size", 2)))))
-    base_lr = float(cfg.get("seedvcFtLr", cfg.get("lr", 1e-5)))
+    base_lr = float(cfg.get("seedvcFtLr", cfg.get("lr", 8e-6)))
 
     _emit(progress_cb, "PREPROCESSING", 4, 0, max_steps, "正在切分并清洗用户完整干声训练集（保留本人自然音色）...")
     work_dataset_dir = out_dir / "_ft_dataset"
@@ -357,13 +334,16 @@ def run_seedvc_finetune(
         try:
             from modules.openvoice.api import ToneColorConverter
 
-            tone_converter = ToneColorConverter(str(ov_cfg), device=device)
+            # OpenVoiceBaseClass.__init__ checks `if 'cuda' in device:` — MUST pass string, not torch.device!
+            ov_device_str = "cuda:0" if device.type == "cuda" else "cpu"
+            tone_converter = ToneColorConverter(str(ov_cfg), device=ov_device_str)
             tone_converter.load_ckpt(str(ov_ckpt))
             tone_converter.model.eval()
             se_db = torch.load(str(ov_se), map_location="cpu")
             perturbation_mode = "openvoice_v2"
+            print(f"[SEEDVC_FT] OpenVoiceV2 离线声纹扰动已就绪 (device={ov_device_str}, se_db={len(se_db)})", flush=True)
         except Exception as exc:
-            print(f"[SEEDVC_FT] OpenVoiceV2 本地加载失败，自动切换为频谱共振峰扰动: {exc}", flush=True)
+            print(f"[SEEDVC_FT] OpenVoiceV2 本地加载失败，自动切换为相位无损均衡扰动: {exc}", flush=True)
             tone_converter = None
             se_db = None
 
@@ -375,15 +355,28 @@ def run_seedvc_finetune(
         model[k].to(device)
     model.cfm.estimator.setup_caches(max_batch_size=batch_size, max_seq_length=8192)
 
-    optimizer = build_optimizer({k: model[k] for k in model}, lr=base_lr)
-    model, optimizer, _, _ = load_checkpoint(
+    model, _, _, _ = load_checkpoint(
         model,
-        optimizer,
+        None,
         str(dit_ckpt_path),
         load_only_params=True,
         ignore_modules=[],
         is_distributed=False,
     )
+
+    # 冻结 length_regulator（保护全部 256 个歌唱 F0 音高档位与 Whisper 语义对齐不被窄音域干声破坏），
+    # 仅微调 cfm (Diffusion Transformer) 音色生成器并维护 EMA 平滑权重，彻底消除高音捏脖子与数码颗粒感！
+    for p in model.length_regulator.parameters():
+        p.requires_grad = False
+    model.length_regulator.eval()
+    model.cfm.train()
+
+    optimizer = build_optimizer({"cfm": model["cfm"]}, lr=base_lr)
+    ema_decay = 0.985
+    cfm_ema: Dict[str, "torch.Tensor"] = {
+        name: val.detach().float().clone()
+        for name, val in model.cfm.state_dict().items()
+    }
 
     _emit(
         progress_cb,
@@ -391,11 +384,8 @@ def run_seedvc_finetune(
         15,
         0,
         max_steps,
-        f"开始 Seed-VC 专属音色微调（共 {max_steps} 步，扰动模式={perturbation_mode}，精度={'bf16' if use_bf16 else 'fp32'}）...",
+        f"开始 Seed-VC 专属音色微调（共 {max_steps} 步，扰动模式={perturbation_mode}，冻结F0音高表+EMA平滑，精度={'bf16' if use_bf16 else 'fp32'}）...",
     )
-
-    for k in model:
-        model[k].train()
 
     step = 0
     ema_loss = 0.0
@@ -447,15 +437,11 @@ def run_seedvc_finetune(
                     y_list.append(campplus(feat.unsqueeze(0)))
                 y = torch.cat(y_list, dim=0)
 
-            with amp_ctx_factory():
-                alt_cond, _, _, alt_commit, alt_cb = model.length_regulator(S_alt, ylens=target_lengths, f0=F0_ori)
-                ori_cond, _, _, ori_commit, ori_cb = model.length_regulator(S_ori, ylens=target_lengths, f0=F0_ori)
-                if alt_commit is None:
-                    alt_commit = 0.0
-                    alt_cb = 0.0
-                    ori_commit = 0.0
-                    ori_cb = 0.0
+                # length_regulator 保持冻结 eval 模式，直接无梯度生成高质量条件特征
+                alt_cond, _, _, _, _ = model.length_regulator(S_alt, ylens=target_lengths, n_quantizers=3, f0=F0_ori)
+                ori_cond, _, _, _, _ = model.length_regulator(S_ori, ylens=target_lengths, n_quantizers=3, f0=F0_ori)
 
+            with amp_ctx_factory():
                 prompt_len_max = torch.clamp(target_lengths - 1, min=1)
                 prompt_len = (torch.rand([B], device=alt_cond.device) * prompt_len_max).floor().long()
                 prompt_len[torch.rand([B], device=alt_cond.device) < 0.1] = 0
@@ -473,16 +459,20 @@ def run_seedvc_finetune(
                 prompt_len = torch.clamp(prompt_len, max=max(0, common_len - 1))
 
                 loss, _ = model.cfm(x, t_lens, prompt_len, cond, y)
-                loss_total = loss + (alt_commit + ori_commit) * 0.05 + (ori_cb + alt_cb) * 0.15
+                loss_total = loss
 
             optimizer.zero_grad()
             loss_total.backward()
             torch.nn.utils.clip_grad_norm_(model.cfm.parameters(), 10.0)
-            torch.nn.utils.clip_grad_norm_(model.length_regulator.parameters(), 10.0)
             optimizer.step("cfm")
-            optimizer.step("length_regulator")
             optimizer.scheduler(key="cfm")
-            optimizer.scheduler(key="length_regulator")
+
+            with torch.no_grad():
+                for name, val in model.cfm.state_dict().items():
+                    if val.is_floating_point():
+                        cfm_ema[name].mul_(ema_decay).add_(val.detach().float(), alpha=1.0 - ema_decay)
+                    else:
+                        cfm_ema[name].copy_(val.detach())
 
             loss_val = float(loss.detach().item())
             ema_loss = loss_val if step == 0 else (ema_loss * 0.96 + loss_val * 0.04)
@@ -499,22 +489,27 @@ def run_seedvc_finetune(
                     f"Seed-VC 专属音色微调中：Step {step}/{max_steps} | loss={ema_loss:.4f}",
                 )
 
-    # 6. 导出 FP16 紧凑微调权重 seedvc_ft.pth（约 380MB，直接兼容 seedvc_engine.py load_checkpoint）
-    _emit(progress_cb, "EXPORTING", 94, max_steps, max_steps, "正在压缩导出 FP16 专属微调权重 seedvc_ft.pth...")
-    compact_net: Dict[str, Dict[str, Any]] = {}
-    for k in model:
-        sd = model[k].state_dict()
-        compact_net[k] = {
+    # 6. 导出 EMA 平滑后的 FP16 紧凑微调权重 seedvc_ft.pth（约 375MB，直接兼容 seedvc_engine.py load_checkpoint）
+    _emit(progress_cb, "EXPORTING", 94, max_steps, max_steps, "正在压缩导出 EMA 平滑 FP16 专属微调权重 seedvc_ft.pth...")
+    compact_net: Dict[str, Dict[str, Any]] = {
+        "cfm": {
             p_name: (p_val.detach().cpu().half() if p_val.is_floating_point() else p_val.detach().cpu())
-            for p_name, p_val in sd.items()
-        }
+            for p_name, p_val in cfm_ema.items()
+        },
+        "length_regulator": {
+            p_name: (p_val.detach().cpu().half() if p_val.is_floating_point() else p_val.detach().cpu())
+            for p_name, p_val in model.length_regulator.state_dict().items()
+        },
+    }
 
     elapsed = round(time.perf_counter() - t_start, 2)
     meta = {
-        "engine": "seedvc_44k_dit_finetune",
+        "engine": "seedvc_44k_dit_finetune_ema_frozen_lr",
         "steps": step,
         "batch_size": batch_size,
         "lr": base_lr,
+        "ema_decay": ema_decay,
+        "frozen_length_regulator": True,
         "perturbation_mode": perturbation_mode,
         "precision": "fp16_export",
         "final_ema_loss": round(ema_loss, 5),
