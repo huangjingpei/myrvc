@@ -313,6 +313,62 @@ def _crossfade(chunk1: np.ndarray, chunk2: np.ndarray, overlap: int) -> np.ndarr
     return chunk2
 
 
+def _plan_phrase_chunk_splits(
+    src_44k: np.ndarray,
+    total_frames: int,
+    sr: int,
+    hop_length: int,
+    max_source_window: int,
+    pad_frames: int = 86,
+) -> List[Tuple[int, int]]:
+    """
+    静音气口智能分段（Silence-Aware Phrase-Boundary Chunking）：
+    把整首歌切分为互不重叠、首尾严格拼满 [0, total_frames) 的逻辑乐句段 [(seg_start, seg_end), ...]；
+    每个切分点都自动落在相邻乐句之间的最低能量静音/气口中央，彻底杜绝固定长度盲切把字劈成两半（如“理-由”变“礼-物”）。
+    """
+    if total_frames <= max_source_window:
+        return [(0, total_frames)]
+
+    # 计算每 mel 帧（hop_length=512 ≈ 11.6ms）的 RMS 能量并用 ~180ms 窗口平滑，精准锁定完整静音气口中央
+    needed = total_frames * hop_length
+    padded = src_44k[:needed] if len(src_44k) >= needed else np.pad(src_44k, (0, needed - len(src_44k)))
+    frame_rms = np.sqrt(np.mean(padded.reshape(total_frames, hop_length) ** 2, axis=1)).astype(np.float32)
+    win = 16  # ~186ms
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    smooth_rms = np.convolve(frame_rms, kernel, mode="same")
+
+    # 逻辑段最大长度需预留左右各 pad_frames（~1.0s）的冗余上下文，确保 ctx_end - ctx_start <= max_source_window
+    safe_pad = min(pad_frames, max(16, max_source_window // 6))
+    max_seg_len = max(128, max_source_window - 2 * safe_pad)
+    min_seg_len = max(64, min(int(6.0 * sr / hop_length), max_seg_len // 2))
+
+    segments: List[Tuple[int, int]] = []
+    seg_start = 0
+    while seg_start < total_frames:
+        left_pad = safe_pad if seg_start > 0 else 0
+        # 若剩余全部帧（加上左侧 pad）已经能装进一个完整窗口，则直接作为最后一段收尾
+        if (total_frames - seg_start) + left_pad <= max_source_window:
+            segments.append((seg_start, total_frames))
+            break
+
+        # 本段可用的最大逻辑结束点（需为右侧留出 safe_pad 的前瞻上下文）
+        max_end = min(total_frames - 1, seg_start + (max_source_window - left_pad - safe_pad))
+        # 搜索区间：本段后半区（[seg_start + min_seg_len, max_end]），寻找最低能量气口
+        search_lo = min(max_end, seg_start + max(min_seg_len, (max_end - seg_start) // 2))
+        if search_lo >= max_end:
+            seg_end = max_end
+        else:
+            local_idx = int(np.argmin(smooth_rms[search_lo : max_end + 1]))
+            seg_end = search_lo + local_idx
+
+        if seg_end <= seg_start:
+            seg_end = min(total_frames, seg_start + max_seg_len)
+        segments.append((seg_start, seg_end))
+        seg_start = seg_end
+
+    return segments
+
+
 def _normalize_for_analysis(audio: np.ndarray) -> np.ndarray:
     """将任意录音量（哪怕手机轻录 -45 dB）统一归一化到标准分析电平，避免绝对阈值误杀轻声温暖片段。"""
     x = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
@@ -481,11 +537,15 @@ def prepare_clean_user_reference(
     clean = clean * (target_rms / rms)
     clean = _soft_limit(clean, knee=0.72, ceil=0.84)
 
+    # 在参考干声末尾追加 0.35s 干净静音隔离带，防止参考音尾音的韵母/气声在 DiT 拼接处直接渗入目标歌曲开头导致吞字/串音
+    tail_pad = np.zeros(int(sr * 0.35), dtype=np.float32)
+    clean_out = np.concatenate([clean, tail_pad]).astype(np.float32)
+
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_wav_path), clean.astype(np.float32), sr, subtype="PCM_16")
+    sf.write(str(out_wav_path), clean_out, sr, subtype="PCM_16")
     final_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(clean ** 2))) + 1e-9)
     return {
-        "duration_sec": round(len(clean) / float(sr), 2),
+        "duration_sec": round(len(clean_out) / float(sr), 2),
         "rms_db": round(final_rms_db, 2),
         "dereverb_applied": dereverb_applied,
         "auto_clean_ref": bool(auto_clean_ref),
@@ -604,7 +664,7 @@ def run_seedvc_synthesis(
     reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.08)))))
     bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
 
-    # 1. Clean user reference vocal
+    # 1. Clean user reference vocal (10.5s 黄金参考长度 + 0.35s 尾静音隔离，给每段 DiT 留出 ~19s 大上下文并大幅减少分段数)
     _emit_stage(progress_cb, "CLEANING_REF", 8, "正在自动优选并清洗用户参考干声（保留自然胸声厚度与个人共鸣）...")
     clean_ref_path = out_dir / "clean_ref.wav"
     ref_stats = prepare_clean_user_reference(
@@ -613,7 +673,7 @@ def run_seedvc_synthesis(
         repo_root=root,
         auto_clean_ref=auto_clean_ref,
         apply_dereverb=apply_dereverb,
-        target_sec=18.0,
+        target_sec=10.5,
         sr=44100,
     )
 
@@ -731,30 +791,33 @@ def run_seedvc_synthesis(
         src_16k = torchaudio.functional.resample(source_t, sr, 16000)
         ref_16k = torchaudio.functional.resample(ref_t, sr, 16000)
 
-        # Full-song Whisper semantic extraction (30s chunks with 5s overlap, matching official Seed-VC)
-        if src_16k.size(-1) <= 16000 * 30:
+        # Full-song Whisper semantic extraction (30s windows with 6s overlap, center-keep so every frame has >=3s left & right context!)
+        total_samples_16k = int(src_16k.size(-1))
+        total_s_frames = total_samples_16k // 320 + 1
+        if total_samples_16k <= 16000 * 30:
             S_alt = semantic_fn(src_16k)
         else:
-            overlapping_time = 5
+            win_samples = 16000 * 30
+            margin_sec = 3
+            step_samples = 16000 * (30 - 2 * margin_sec)  # 24s stride, 6s overlap
+            margin_frames = 50 * margin_sec  # 150 frames = 3.0s
+            keep_end_frame = 50 * (30 - margin_sec)  # 1350 frames = 27.0s
             s_alt_list = []
-            buf = None
-            traversed = 0
-            while traversed < src_16k.size(-1):
-                if buf is None:
-                    chunk = src_16k[:, traversed : traversed + 16000 * 30]
-                else:
-                    chunk = torch.cat(
-                        [buf, src_16k[:, traversed : traversed + 16000 * (30 - overlapping_time)]],
-                        dim=-1,
-                    )
+            st = 0
+            while st < total_samples_16k:
+                ed = min(total_samples_16k, st + win_samples)
+                chunk = src_16k[:, st:ed]
                 s_part = semantic_fn(chunk)
-                if traversed == 0:
-                    s_alt_list.append(s_part)
-                else:
-                    s_alt_list.append(s_part[:, 50 * overlapping_time :])
-                buf = chunk[:, -16000 * overlapping_time :]
-                traversed += 30 * 16000 if traversed == 0 else chunk.size(-1) - 16000 * overlapping_time
-            S_alt = torch.cat(s_alt_list, dim=1)
+                is_first = st == 0
+                is_last = ed >= total_samples_16k
+                lo = 0 if is_first else margin_frames
+                hi = s_part.size(1) if is_last else min(s_part.size(1), keep_end_frame)
+                if hi > lo:
+                    s_alt_list.append(s_part[:, lo:hi])
+                if is_last:
+                    break
+                st += step_samples
+            S_alt = torch.cat(s_alt_list, dim=1)[:, :total_s_frames]
 
         S_ori = semantic_fn(ref_16k)
         mel = mel_spectrogram(source_t, **mel_fn_args)
@@ -802,30 +865,44 @@ def run_seedvc_synthesis(
         cond, _, _, _, _ = model.length_regulator(S_alt, ylens=target_lengths, n_quantizers=3, f0=F0_alt)
         prompt_cond, _, _, _, _ = model.length_regulator(S_ori, ylens=target2_lengths, n_quantizers=3, f0=F0_ori)
 
-        # 4. Chunked DiT flow-matching synthesis + BigVGAN v2 vocoder
+        # 4. Silence-Aware Phrase-Boundary DiT synthesis + Overlap-Discard + BigVGAN v2 vocoder
+        # 静音气口分段 + 前后 1.0s 冗余上下文丢弃：绝不在字中盲切，且丢弃每段首尾不稳定边缘，彻底根治跨段吐字变味/吞字！
         max_context_window = sr // hop_length * 30
-        overlap_frame_len = 16
+        half_ov_frames = 8
+        overlap_frame_len = half_ov_frames * 2  # 16 frames (~186ms) centered inside silence gap
         overlap_wave_len = overlap_frame_len * hop_length
-        max_source_window = max(64, max_context_window - mel2.size(2))
+        max_source_window = max(256, max_context_window - int(mel2.size(2)))
         total_frames = int(cond.size(1))
-        est_chunks = max(1, (total_frames + max_source_window - overlap_frame_len - 1) // max(1, max_source_window - overlap_frame_len))
+        pad_frames = min(86, max(16, max_source_window // 6))  # ~1.0s lookbehind/lookahead
 
-        processed = 0
+        segments = _plan_phrase_chunk_splits(
+            src_44k=src_44k,
+            total_frames=total_frames,
+            sr=sr,
+            hop_length=hop_length,
+            max_source_window=max_source_window,
+            pad_frames=pad_frames,
+        )
+        est_chunks = len(segments)
+
         chunks: List[np.ndarray] = []
-        chunk_idx = 0
-        prev_chunk: Optional[torch.Tensor] = None
+        prev_tail: Optional[np.ndarray] = None
 
-        while processed < total_frames:
-            chunk_idx += 1
-            pct = 32 + int(50 * min(1.0, (chunk_idx - 1) / float(est_chunks)))
+        for idx_seg, (seg_start, seg_end) in enumerate(segments):
+            chunk_idx = idx_seg + 1
+            is_first = idx_seg == 0
+            is_last = idx_seg == est_chunks - 1
+            pct = 32 + int(50 * min(1.0, idx_seg / float(est_chunks)))
             _emit_stage(
                 progress_cb,
                 "SYNTHESIZING",
                 pct,
-                f"正在运行 Seed-VC 44.1kHz Singing DiT 扩散合成（分段 {chunk_idx}/{est_chunks}，{diffusion_steps} 步）...",
+                f"正在运行 Seed-VC 44.1kHz Singing DiT 气口智能分段合成（乐句段 {chunk_idx}/{est_chunks}，{diffusion_steps} 步）...",
             )
-            chunk_cond = cond[:, processed : processed + max_source_window]
-            is_last = processed + max_source_window >= total_frames
+
+            ctx_start = max(0, seg_start - (0 if is_first else pad_frames))
+            ctx_end = min(total_frames, seg_end + (0 if is_last else pad_frames))
+            chunk_cond = cond[:, ctx_start:ctx_end]
             cat_cond = torch.cat([prompt_cond, chunk_cond], dim=1)
 
             amp_ctx = (
@@ -844,25 +921,41 @@ def run_seedvc_synthesis(
                     inference_cfg_rate=cfg_rate,
                 )
             vc_target = vc_target[:, :, mel2.size(-1) :]
-            vc_wave = bigvgan_model(vc_target.float()).squeeze()[None, :]
+            vc_wave_np = bigvgan_model(vc_target.float()).squeeze().detach().cpu().numpy().astype(np.float32)
 
-            step_frames = max(1, int(vc_target.size(2)) - overlap_frame_len)
-            if processed == 0:
-                if is_last:
-                    chunks.append(vc_wave[0].cpu().numpy())
-                    break
-                chunks.append(vc_wave[0, :-overlap_wave_len].cpu().numpy())
-                prev_chunk = vc_wave[0, -overlap_wave_len:]
-                processed += step_frames
+            # 精确裁剪掉前后不稳定的 pad 边缘，只保留中心高质量乐句 + 静音交叉淡变重叠区
+            rel_start = seg_start - ctx_start
+            rel_end = seg_end - ctx_start
+            keep_l_frames = 0 if is_first else max(0, rel_start - half_ov_frames)
+            keep_r_frames = (ctx_end - ctx_start) if is_last else min(ctx_end - ctx_start, rel_end + half_ov_frames)
+
+            w_l = keep_l_frames * hop_length
+            w_r = len(vc_wave_np) if is_last else min(len(vc_wave_np), keep_r_frames * hop_length)
+            piece = vc_wave_np[w_l:w_r]
+
+            if is_first and is_last:
+                chunks.append(piece)
+            elif is_first:
+                if len(piece) > overlap_wave_len:
+                    chunks.append(piece[:-overlap_wave_len])
+                    prev_tail = piece[-overlap_wave_len:].copy()
+                else:
+                    chunks.append(piece)
+                    prev_tail = None
             elif is_last:
-                assert prev_chunk is not None
-                chunks.append(_crossfade(prev_chunk.cpu().numpy(), vc_wave[0].cpu().numpy(), overlap_wave_len))
-                break
+                if prev_tail is not None and len(piece) >= len(prev_tail):
+                    chunks.append(_crossfade(prev_tail, piece, len(prev_tail)))
+                else:
+                    chunks.append(piece)
             else:
-                assert prev_chunk is not None
-                chunks.append(_crossfade(prev_chunk.cpu().numpy(), vc_wave[0, :-overlap_wave_len].cpu().numpy(), overlap_wave_len))
-                prev_chunk = vc_wave[0, -overlap_wave_len:]
-                processed += step_frames
+                if prev_tail is not None and len(piece) >= len(prev_tail):
+                    piece = _crossfade(prev_tail, piece, len(prev_tail))
+                if len(piece) > overlap_wave_len:
+                    chunks.append(piece[:-overlap_wave_len])
+                    prev_tail = piece[-overlap_wave_len:].copy()
+                else:
+                    chunks.append(piece)
+                    prev_tail = None
 
         wave_44k = np.concatenate(chunks).astype(np.float32)
 
