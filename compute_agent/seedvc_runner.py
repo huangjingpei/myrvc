@@ -320,10 +320,17 @@ class SeedVcJobRunner:
                     ref_vocal_url, local_ref_path, max_bytes=max_audio_bytes, cancel_check=self._is_cancelled
                 )
 
+            # 支持通过 synthesis_config.seedvcUseFinetuned=false 一键切换为纯官方原版 44.1kHz Singing DiT 底模（Zero-Shot）
+            use_ft = bool(synthesis_config.get("seedvcUseFinetuned", True))
+            if not use_ft:
+                local_ft_ckpt_path = None
+                ft_ckpt_url = None
+                ft_ckpt_sha256 = None
+
             # 按 SHA-256 优先命中算力机本地微调权重缓存；未命中时若下发了 R2 预签名 URL 则直拉并写入缓存
             clean_ft_sha = (ft_ckpt_sha256 or "").strip().lower()
             ft_cache_dir = self.repo_root / "assets" / "seedvc_ft_cache"
-            if local_ft_ckpt_path is None and re.match(r"^[a-f0-9]{64}$", clean_ft_sha):
+            if use_ft and local_ft_ckpt_path is None and re.match(r"^[a-f0-9]{64}$", clean_ft_sha):
                 cached = ft_cache_dir / f"{clean_ft_sha}.pth"
                 if cached.is_file() and cached.stat().st_size > 1024:
                     local_ft_ckpt_path = cached

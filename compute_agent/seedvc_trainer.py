@@ -148,6 +148,22 @@ def prepare_finetune_dataset(
         if not clips:
             clips = [raw[: min(len(raw), max_len)].copy()]
 
+    # 过滤掉明显挤嗓/鸭叫高鼻音切片（450-1100Hz > 58% 且 120-420Hz < 22%），保留至少一半高质量片段
+    if len(clips) > 6:
+        scored_clips: List[Tuple[float, np.ndarray]] = []
+        for c in clips:
+            sub = c[::2]
+            spec = np.abs(np.fft.rfft(sub * np.hanning(len(sub)))) ** 2
+            freqs = np.fft.rfftfreq(len(sub), 2.0 / sr)
+            tot = float(np.sum(spec[freqs >= 80.0])) + 1e-12
+            chest = float(np.sum(spec[(freqs >= 120.0) & (freqs <= 420.0)])) / tot
+            honk = float(np.sum(spec[(freqs >= 450.0) & (freqs <= 1100.0)])) / tot
+            is_strained = honk > 0.58 and chest < 0.22
+            scored_clips.append((0.0 if is_strained else (chest - max(0.0, honk - 0.50)), c))
+        clean_clips = [c for s, c in scored_clips if s > 0.0]
+        if len(clean_clips) >= max(4, len(clips) // 3):
+            clips = clean_clips
+
     if len(clips) > max_total_clips:
         # 均匀抽样覆盖整段 5~20 分钟录音，而非只取前几分钟
         idxs = np.linspace(0, len(clips) - 1, max_total_clips, dtype=int)
