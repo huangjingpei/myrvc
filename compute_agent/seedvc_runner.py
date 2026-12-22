@@ -386,11 +386,26 @@ class SeedVcJobRunner:
                     self._active_proc = proc
 
                 assert proc.stdout is not None
+                timed_out = threading.Event()
+                stop_watch = threading.Event()
+
+                def _watchdog() -> None:
+                    while not stop_watch.wait(5.0):
+                        if proc.poll() is not None:
+                            return
+                        if time.monotonic() - t0 > timeout_sec:
+                            timed_out.set()
+                            terminate_process_tree(proc)
+                            return
+
+                wd = threading.Thread(target=_watchdog, daemon=True)
+                wd.start()
                 try:
                     for raw_line in iter(proc.stdout.readline, b""):
                         log_f.write(raw_line)
                         log_f.flush()
-                        if time.monotonic() - t0 > timeout_sec:
+                        if timed_out.is_set() or time.monotonic() - t0 > timeout_sec:
+                            timed_out.set()
                             terminate_process_tree(proc)
                             raise TimeoutError(f"Seed-VC 合成子进程超时 ({timeout_sec}s)")
                         if self._is_cancelled():
@@ -411,7 +426,10 @@ class SeedVcJobRunner:
                                     stage_message=msg,
                                     log_tail=_tail_text(log_path, 4000),
                                 )
+                    if timed_out.is_set():
+                        raise TimeoutError(f"Seed-VC 合成子进程静默卡死超时 ({timeout_sec}s)，已自动强杀释放算力")
                 finally:
+                    stop_watch.set()
                     try:
                         proc.stdout.close()
                     except Exception:
