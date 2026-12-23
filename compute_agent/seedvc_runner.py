@@ -320,8 +320,9 @@ class SeedVcJobRunner:
                     ref_vocal_url, local_ref_path, max_bytes=max_audio_bytes, cancel_check=self._is_cancelled
                 )
 
-            # 支持通过 synthesis_config.seedvcUseFinetuned=false 一键切换为纯官方原版 44.1kHz Singing DiT 底模（Zero-Shot）
-            use_ft = bool(synthesis_config.get("seedvcUseFinetuned", True))
+            # Zero-shot is the production default; use a fine-tuned checkpoint only
+            # when synthesis_config.seedvcUseFinetuned is explicitly true.
+            use_ft = bool(synthesis_config.get("seedvcUseFinetuned", False))
             if not use_ft:
                 local_ft_ckpt_path = None
                 ft_ckpt_url = None

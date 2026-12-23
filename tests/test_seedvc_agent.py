@@ -20,6 +20,9 @@ from compute_agent.auth import AgentAuthConfig, compute_signature
 from compute_agent.cache_cleaner import CacheCleaner, validate_managed_synth_key
 from compute_agent.seedvc_engine import (
     _crossfade,
+    _audio_quality_metrics,
+    _estimate_true_peak,
+    _guard_true_peak,
     _plan_silence_aware_chunks,
     apply_studio_vocal_chain,
     check_seedvc_models_status,
@@ -62,6 +65,13 @@ class SeedVcComputeAgentTest(unittest.TestCase):
         self.assertEqual(len(selected), sr * 10)
         self.assertGreater(float(np.sqrt(np.mean(selected ** 2))), 0.08)
 
+        # Short references still go through singing/strain scoring instead of bypassing it.
+        short_t = np.arange(sr * 10, dtype=np.float32) / sr
+        short_singing = (0.16 * np.sin(2 * np.pi * 220 * short_t) + 0.05 * np.sin(2 * np.pi * 660 * short_t)).astype(np.float32)
+        short_selected, short_meta = select_best_reference_window_with_meta(short_singing, sr=sr, window_sec=24.0)
+        self.assertEqual(len(short_selected), len(short_singing))
+        self.assertEqual(short_meta["mode"], "singing")
+
         # Studio mastering chain preserves exact 48kHz stereo frame length and has no NaN/Inf
         t48 = np.arange(48000 * 2, dtype=np.float32) / 48000.0
         vocal = (0.15 * np.sin(2 * np.pi * 330 * t48)).astype(np.float32)
@@ -69,6 +79,10 @@ class SeedVcComputeAgentTest(unittest.TestCase):
         self.assertEqual(out.shape, (48000 * 2, 2))
         self.assertTrue(np.all(np.isfinite(out)))
         self.assertLessEqual(float(np.max(np.abs(out))), 0.99)
+
+        # Cloud master defaults to a dry centered stem; optional stochastic tail stays off.
+        dry_out = apply_studio_vocal_chain(vocal, vocal, sr=48000)
+        self.assertTrue(np.array_equal(dry_out[:, 0], dry_out[:, 1]))
 
     def test_cache_cleaner_synth_jobs(self) -> None:
         with TemporaryDirectory() as td:
@@ -270,6 +284,21 @@ class SeedVcComputeAgentTest(unittest.TestCase):
         h_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(out_h ** 2))) + 1e-9)
         self.assertLess(h_rms_db, -12.0)
         self.assertLessEqual(float(np.max(np.abs(out_h))), 0.96)
+
+    def test_stage_metrics_and_true_peak_guard(self) -> None:
+        sr = 48000
+        t = np.arange(sr, dtype=np.float32) / sr
+        hot = (0.98 * np.sin(2.0 * np.pi * 997.0 * t)).astype(np.float32)
+        guarded, before, gain = _guard_true_peak(np.stack([hot, hot], axis=1), ceiling_db=-2.0)
+        after = _estimate_true_peak(guarded)
+        metrics = _audio_quality_metrics(guarded, sr)
+
+        self.assertGreater(before, after)
+        self.assertLessEqual(after, 10.0 ** (-2.0 / 20.0) + 1e-4)
+        self.assertLess(gain, 1.0)
+        self.assertEqual(metrics["duration_sec"], 1.0)
+        self.assertGreater(metrics["sample_peak_dbfs"], -3.0)
+        self.assertEqual(metrics["non_finite_samples"], 0.0)
 
 
 if __name__ == "__main__":

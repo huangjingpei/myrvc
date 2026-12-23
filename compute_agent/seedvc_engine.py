@@ -17,7 +17,7 @@ VocalGenie · Seed-VC 44.1kHz Singing DiT + BigVGAN v2 专业录音棚级离线�
   4. Seed-VC 44.1kHz Singing DiT 流匹配生成（Ampere+ 自动 BF16 零溢出精度 + 静音感知乐句边界分块 +
      1.5s Overlap-Discard + 120ms 余弦平滑拼接，绝不在歌词中间硬切）+ BigVGAN v2 声码器。
   5. 透明录音棚级 48kHz 母带人声链（自适应相对前瞻门控 + 单次克制音乐化 EQ + 动态分频去齿音 +
-     软拐点光学压限 + 相对响度精准匹配且封顶防削波失真 + 干净立体声 Plate 混响），独立试听与
+     轻压缩 + 相对响度匹配 + 默认干声输出 + MP3 编码前真峰值余量控制与编码后复核），独立试听与
      Android 端侧 StudioVocalChain 均自然圆润、不薄不刺、吐字清晰。
   6. 导出 48kHz 立体声 320kbps MP3（baked_vocal.mp3）严格对齐 VocalGenie CLOUD_BAKED 双轨引擎。
 """
@@ -170,7 +170,12 @@ def _find_ffmpeg(repo_root: Path) -> str:
     return "ffmpeg"
 
 
-def _load_audio_mono(path: Path, target_sr: int, repo_root: Path) -> np.ndarray:
+def _load_audio_mono(
+    path: Path,
+    target_sr: int,
+    repo_root: Path,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> np.ndarray:
     """健壮加载任意格式音频（wav/mp3/m4a/flac）为单声道 float32 numpy 数组。"""
     import soundfile as sf
     from scipy.signal import resample_poly
@@ -180,6 +185,9 @@ def _load_audio_mono(path: Path, target_sr: int, repo_root: Path) -> np.ndarray:
         if data.ndim == 2:
             data = data.mean(axis=1)
         data = np.asarray(data, dtype=np.float32)
+        if diagnostics is not None:
+            diagnostics["non_finite_samples"] = int(np.count_nonzero(~np.isfinite(data)))
+        data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
         if sr != target_sr:
             g = int(np.gcd(int(sr), int(target_sr)))
             data = resample_poly(data, int(target_sr) // g, int(sr) // g).astype(np.float32)
@@ -191,7 +199,10 @@ def _load_audio_mono(path: Path, target_sr: int, repo_root: Path) -> np.ndarray:
             "-ac", "1", "-ar", str(target_sr), "-f", "f32le", "-",
         ]
         res = subprocess.run(cmd, capture_output=True, check=True)
-        return np.frombuffer(res.stdout, dtype=np.float32).copy()
+        data = np.frombuffer(res.stdout, dtype=np.float32).copy()
+        if diagnostics is not None:
+            diagnostics["non_finite_samples"] = int(np.count_nonzero(~np.isfinite(data)))
+        return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _peaking_eq(x: np.ndarray, sr: int, f0: float, gain_db: float, Q: float) -> np.ndarray:
@@ -293,8 +304,8 @@ def _soft_compressor(
     x: np.ndarray,
     sr: int,
     thresh_db: float = -20.0,
-    ratio: float = 2.0,
-    makeup_db: float = 1.0,
+    ratio: float = 1.6,
+    makeup_db: float = 0.5,
     knee_db: float = 6.0,
 ) -> np.ndarray:
     """透明软拐点人声压限器（LA-2A 风格 Soft-Knee，稳住主歌/副歌动态差且绝不抽吸发硬）。"""
@@ -334,11 +345,11 @@ def _soft_compressor(
 def _studio_plate_reverb(
     mono: np.ndarray,
     sr: int,
-    wet: float = 0.08,
+    wet: float = 0.0,
     decay_sec: float = 1.05,
     predelay_ms: float = 24.0,
 ) -> np.ndarray:
-    """干净的录音棚短板式立体声混响（260Hz..4.8kHz 温润带通，托起空间融合感且不糊吐字）。"""
+    """Optional noise-IR stereo tail; disabled by default to keep consonants clean."""
     if wet <= 1e-4:
         return np.stack([mono, mono], axis=-1).astype(np.float32)
     from scipy.signal import butter, fftconvolve, sosfiltfilt
@@ -378,6 +389,129 @@ def _soft_limit(arr: np.ndarray, knee: float = 0.78, ceil: float = 0.89) -> np.n
         limited = knee + (ceil - knee) * np.tanh(excess)
         out[over] = np.sign(arr[over]) * limited
     return np.clip(out, -0.96, 0.96).astype(np.float32)
+
+
+def _estimate_true_peak(audio: np.ndarray, oversample: int = 4, block_frames: int = 96000) -> float:
+    """Estimate inter-sample peak with polyphase oversampling and bounded memory."""
+    from scipy.signal import resample_poly
+
+    x = np.asarray(audio, dtype=np.float32)
+    if x.size == 0:
+        return 0.0
+    peak = max(float(np.max(x)), -float(np.min(x)))
+    margin = 32
+    for start in range(0, len(x), block_frames):
+        end = min(len(x), start + block_frames)
+        ext_start = max(0, start - margin)
+        ext_end = min(len(x), end + margin)
+        up = resample_poly(x[ext_start:ext_end], oversample, 1, axis=0)
+        local_start = (start - ext_start) * oversample
+        local_end = min(len(up), (end - ext_start) * oversample)
+        if local_end > local_start:
+            peak = max(peak, float(np.max(np.abs(up[local_start:local_end]))))
+    return peak
+
+
+def _guard_true_peak(
+    audio: np.ndarray,
+    ceiling_db: float = -2.0,
+) -> Tuple[np.ndarray, float, float]:
+    """Leave codec headroom using a 4x true-peak estimate; return audio and gain stats."""
+    x = np.asarray(audio, dtype=np.float32)
+    peak_before = _estimate_true_peak(x)
+    ceiling = 10.0 ** (float(ceiling_db) / 20.0)
+    gain = min(1.0, ceiling / max(peak_before, 1e-12))
+    return (x * np.float32(gain)).astype(np.float32), peak_before, gain
+
+
+def _measure_encoded_mp3(mp3_path: Path, ffmpeg: str, sr: int = 48000) -> Dict[str, float]:
+    """Measure the decoded deliverable, rather than reporting pre-encode WAV levels."""
+    cmd = [
+        ffmpeg, "-nostdin", "-v", "error", "-i", str(mp3_path),
+        "-map", "0:a:0", "-f", "f32le", "-acodec", "pcm_f32le",
+        "-ar", str(sr), "-ac", "2", "pipe:1",
+    ]
+    result = subprocess.run(cmd, capture_output=True, check=True)
+    decoded = np.frombuffer(result.stdout, dtype=np.float32)
+    if decoded.size == 0 or decoded.size % 2:
+        raise RuntimeError("MP3 编码后复核失败：无法解码有效的 48kHz 立体声数据")
+    decoded = decoded.reshape(-1, 2)
+    sample_peak = 0.0
+    clipped_samples = 0
+    square_sum = 0.0
+    block = max(1, sr * 4)
+    for start in range(0, len(decoded), block):
+        chunk = decoded[start : start + block]
+        if not np.all(np.isfinite(chunk)):
+            raise RuntimeError("MP3 编码后复核失败：解码数据包含 NaN 或 Inf")
+        sample_peak = max(sample_peak, float(np.max(chunk)), -float(np.min(chunk)))
+        clipped_samples += int(np.count_nonzero(np.abs(chunk) >= 1.0))
+        chunk64 = chunk.astype(np.float64)
+        square_sum += float(np.sum(chunk64 * chunk64))
+    rms = float(np.sqrt(square_sum / float(decoded.size)))
+    clipped_pct = float(clipped_samples / float(decoded.size) * 100.0)
+    true_peak = _estimate_true_peak(decoded)
+    return {
+        "rms_db": float(20.0 * np.log10(rms + 1e-12)),
+        "sample_peak_dbfs": float(20.0 * np.log10(sample_peak + 1e-12)),
+        "true_peak_dbtp": float(20.0 * np.log10(true_peak + 1e-12)),
+        "clipped_sample_pct": clipped_pct,
+        "duration_sec": float(len(decoded) / float(sr)),
+    }
+
+
+def _audio_quality_metrics(audio: np.ndarray, sr: int) -> Dict[str, float]:
+    """Compact, stage-local level and clipping measurements for synthesis diagnostics."""
+    x = np.asarray(audio, dtype=np.float32)
+    non_finite_count = 0
+    near_full_scale = 0
+    square_sum = 0.0
+    block_samples = max(1, int(sr) * 5)
+    for start in range(0, len(x), block_samples):
+        block = x[start : start + block_samples]
+        non_finite_count += int(np.count_nonzero(~np.isfinite(block)))
+        safe_block = np.nan_to_num(block, nan=0.0, posinf=0.0, neginf=0.0)
+        near_full_scale += int(np.count_nonzero((safe_block >= 0.999) | (safe_block <= -0.999)))
+        block64 = safe_block.astype(np.float64)
+        square_sum += float(np.sum(block64 * block64))
+    x = np.nan_to_num(x, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    if x.ndim == 1:
+        x = x[:, None]
+    if x.size == 0:
+        return {
+            "duration_sec": 0.0,
+            "rms_db": -120.0,
+            "active_rms_db": -120.0,
+            "sample_peak_dbfs": -120.0,
+            "near_full_scale_pct": 0.0,
+            "non_finite_samples": float(non_finite_count),
+        }
+
+    peak = max(float(np.max(x)), -float(np.min(x)))
+    rms = float(np.sqrt(square_sum / float(x.size)))
+    hop = max(1, int(sr) // 100)
+    n_frames = len(x) // hop
+    if n_frames:
+        frame_rms_parts: List[np.ndarray] = []
+        frame_block = max(1, int(sr) * 5 // hop)
+        for start_fr in range(0, n_frames, frame_block):
+            end_fr = min(n_frames, start_fr + frame_block)
+            frames = x[start_fr * hop : end_fr * hop].reshape(end_fr - start_fr, hop, x.shape[1])
+            frame_rms_parts.append(np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=(1, 2))))
+        frame_rms = np.concatenate(frame_rms_parts)
+        p50 = float(np.percentile(frame_rms, 50))
+        active = frame_rms[frame_rms >= max(1e-6, p50 * 0.65)]
+        active_rms = float(np.sqrt(np.mean(np.square(active, dtype=np.float64)))) if len(active) else rms
+    else:
+        active_rms = rms
+    return {
+        "duration_sec": float(len(x) / float(sr)),
+        "rms_db": float(20.0 * np.log10(rms + 1e-12)),
+        "active_rms_db": float(20.0 * np.log10(active_rms + 1e-12)),
+        "sample_peak_dbfs": float(20.0 * np.log10(peak + 1e-12)),
+        "near_full_scale_pct": float(near_full_scale / float(x.size) * 100.0),
+        "non_finite_samples": float(non_finite_count),
+    }
 
 
 def _crossfade(chunk1: np.ndarray, chunk2: np.ndarray, overlap: int) -> np.ndarray:
@@ -489,8 +623,9 @@ def select_best_reference_window_with_meta(
       3) 若用户样本全部为朗读无歌唱，自动平滑回退为最干净、最温润、无削波的朗读窗口。
     """
     win_len = int(sr * window_sec)
-    if len(audio_44k) <= win_len:
-        return audio_44k.astype(np.float32), {"start_sec": 0.0, "mode": "full_short"}
+    if len(audio_44k) <= 0:
+        return audio_44k.astype(np.float32), {"start_sec": 0.0, "mode": "empty"}
+    candidate_len = min(win_len, len(audio_44k))
 
     from scipy.signal import butter, sosfiltfilt
 
@@ -507,14 +642,14 @@ def select_best_reference_window_with_meta(
     best_start = 0
     best_info: Dict[str, Any] = {"start_sec": 0.0, "mode": "fallback"}
 
-    for start in range(0, len(audio_44k) - win_len + 1, hop):
-        seg_raw = audio_44k[start : start + win_len]
-        seg = norm_hp[start : start + win_len]
+    for start in range(0, len(audio_44k) - candidate_len + 1, hop):
+        seg_raw = audio_44k[start : start + candidate_len]
+        seg = norm_hp[start : start + candidate_len]
         if float(np.max(np.abs(seg))) < 0.02:
             continue
 
         f_st = int(round((start / float(sr)) * fr_per_sec))
-        f_ed = min(len(hnr_all), int(round(((start + win_len) / float(sr)) * fr_per_sec)))
+        f_ed = min(len(hnr_all), int(round(((start + candidate_len) / float(sr)) * fr_per_sec)))
         if f_ed - f_st < 25:
             continue
 
@@ -621,7 +756,7 @@ def select_best_reference_window_with_meta(
                 "mode": "singing" if sustained_ratio >= 0.40 else "speech",
             }
 
-    return audio_44k[best_start : best_start + win_len].astype(np.float32), best_info
+    return audio_44k[best_start : best_start + candidate_len].astype(np.float32), best_info
 
 
 def select_best_reference_window(audio_44k: np.ndarray, sr: int = 44100, window_sec: float = 24.0) -> np.ndarray:
@@ -651,7 +786,8 @@ def prepare_clean_user_reference(
     import soundfile as sf
     from scipy.signal import butter, sosfiltfilt
 
-    raw = _load_audio_mono(ref_audio_path, sr, repo_root)
+    ref_load_diagnostics: Dict[str, Any] = {}
+    raw = _load_audio_mono(ref_audio_path, sr, repo_root, diagnostics=ref_load_diagnostics)
     raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     seg, sel_info = select_best_reference_window_with_meta(raw, sr=sr, window_sec=24.0)
 
@@ -738,10 +874,15 @@ def prepare_clean_user_reference(
 
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out_wav_path), clean.astype(np.float32), sr, subtype="PCM_16")
-    final_rms_db = float(20.0 * np.log10(float(np.sqrt(np.mean(clean ** 2))) + 1e-9))
+    clean_metrics = _audio_quality_metrics(clean, sr)
     return {
         "duration_sec": round(len(clean) / float(sr), 2),
-        "rms_db": round(final_rms_db, 2),
+        "rms_db": round(clean_metrics["rms_db"], 2),
+        "active_rms_db": round(clean_metrics["active_rms_db"], 2),
+        "sample_peak_dbfs": round(clean_metrics["sample_peak_dbfs"], 2),
+        "near_full_scale_pct": round(clean_metrics["near_full_scale_pct"], 6),
+        "audio_metrics": clean_metrics,
+        "input_non_finite_samples": int(ref_load_diagnostics.get("non_finite_samples", 0)),
         "dereverb_applied": dereverb_applied,
         "auto_clean_ref": bool(auto_clean_ref),
         "dropped_nonharmonic": dropped_nonharmonic,
@@ -904,19 +1045,18 @@ def apply_studio_vocal_chain(
     vocal_48k_mono: np.ndarray,
     src_dry_48k_mono: np.ndarray,
     sr: int = 48000,
-    reverb_wet: float = 0.08,
+    reverb_wet: float = 0.0,
 ) -> np.ndarray:
     """
     透明录音棚级离线母带人声链（Studio v2），输出 48kHz 立体声 float32：
       1) 自适应相对前瞻静音门控（相对本曲有效中位响度 -36dB..-23dB，15ms 前瞻 / 200ms 释放，
          绝不切碎 -32dB 老歌的轻唱与辅音起音，同时彻底净化乐句间扩散底噪）；
-      2) 克制单次音乐化润色 EQ（80Hz HPF / -0.8dB@250Hz / +1.0dB@3.2kHz / +0.8dB@10kHz），
-         独立 Web 试听清晰饱满，叠加 Android 端侧 StudioVocalChain 亦绝不发薄发刺；
+      2) 中性 EQ（80Hz HPF / -0.8dB@250Hz），不再宽带提升 3.2kHz 与空气频段，避免把模型齿音和端侧处理一起推高；
       3) 分频动态去齿音（6.2~9.5kHz，最大 -3.0 dB，消除尖刺 s/sh/ch）；
-      4) 透明 Soft-Knee 光学人声压限（-20dB, 2.0:1, 6dB 软拐点, +1.0dB makeup）；
+      4) 轻度 Soft-Knee 人声压缩（-20dB, 1.6:1, 6dB 软拐点, +0.5dB makeup）；
       5) 相对响度 1:1 对齐原唱干声（确保与伴奏轨完美融合），同时设立 -13.5 dBFS 有效响度保护封顶与
          -1.0 dBFS 软限幅上限（彻底根治高响度曲目被顶到 -7 dB 削波发脆的问题）；
-      6) 干净的 260Hz~4.8kHz 录音棚短板式立体声混响。
+      6) 默认关闭随机卷积混响，避免高频辅音叠加人工颗粒；输出保留干声中心像。
     """
     from scipy.signal import butter, sosfiltfilt
 
@@ -960,12 +1100,12 @@ def apply_studio_vocal_chain(
     sos_hp = butter(4, 80.0, btype="highpass", fs=sr, output="sos")
     v = sosfiltfilt(sos_hp, v.astype(np.float64)).astype(np.float32)
     v = _peaking_eq(v, sr, 250.0, -0.8, 1.0)
-    v = _peaking_eq(v, sr, 3200.0, +1.0, 0.9)
-    v = _high_shelf_eq(v, sr, 10000.0, +0.8, 0.7)
+    # Leave upper presence/air neutral: Seed-VC consonant noise is better handled
+    # by the de-esser than by a broad boost that is repeated by downstream players.
 
     # 3. 透明分频动态去齿音 + Soft-Knee 人声平稳压限
     v = _dynamic_deesser(v, sr, low_hz=6200.0, high_hz=9500.0, max_reduce_db=3.0)
-    v = _soft_compressor(v, sr, thresh_db=-20.0, ratio=2.0, makeup_db=1.0, knee_db=6.0)
+    v = _soft_compressor(v, sr, thresh_db=-20.0, ratio=1.6, makeup_db=0.5, knee_db=6.0)
 
     # 4. 相对原唱干声精确响度对齐（带安全动态上限，防高响度曲目削波发脆）
     if int(np.count_nonzero(act_mask)) > 15:
@@ -1029,7 +1169,10 @@ def run_seedvc_synthesis(
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
     ref_dereverb = bool(cfg.get("seedvcRefDereverb", cfg.get("ref_dereverb", True)))
     auto_f0_adjust = bool(cfg.get("seedvcAutoF0Adjust", cfg.get("auto_f0_adjust", False)))
-    reverb_wet = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.08)))))
+    reverb_wet_requested = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.0)))))
+    # The previous noise-IR convolution added an artificial tail to every syllable.
+    # Keep the cloud vocal stem dry; ambience belongs in the final mix.
+    reverb_wet = 0.0
     bitrate_kbps = max(192, min(320, int(cfg.get("seedvcVocalBitrateKbps", cfg.get("bitrate_kbps", 320)))))
 
     # 1. Singing-aware clean user reference curation
@@ -1072,12 +1215,14 @@ def run_seedvc_synthesis(
     dit_amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if use_fp16 else torch.float32)
 
     dit_cfg_path = models_dir / REQUIRED_SEEDVC_FILES["dit_cfg"]
+    use_finetuned = bool(cfg.get("seedvcUseFinetuned", ft_checkpoint_path is not None))
+    use_finetuned = use_finetuned and bool(ft_checkpoint_path and Path(ft_checkpoint_path).is_file())
     dit_ckpt_path = (
         Path(ft_checkpoint_path).resolve()
-        if ft_checkpoint_path and Path(ft_checkpoint_path).is_file()
+        if use_finetuned
         else (models_dir / REQUIRED_SEEDVC_FILES["dit_ckpt"])
     )
-    model_mode = "finetuned" if (ft_checkpoint_path and Path(ft_checkpoint_path).is_file()) else "zero_shot"
+    model_mode = "finetuned" if use_finetuned else "zero_shot"
 
     with dit_cfg_path.open("r", encoding="utf-8") as f:
         dit_cfg = yaml.safe_load(f)
@@ -1148,7 +1293,10 @@ def run_seedvc_synthesis(
 
     # 3. Load source dry vocal (keep exact 48kHz copy for mastering; normalize 16k copy for Whisper & RMVPE!)
     _emit_stage(progress_cb, "SYNTHESIZING", 25, "正在提取原唱 FP32 Whisper 居中语义与净化 RMVPE 歌唱音高...")
-    src_48k = _load_audio_mono(Path(dry_vocal_path), 48000, root)
+    source_load_diagnostics: Dict[str, Any] = {}
+    src_48k = _load_audio_mono(Path(dry_vocal_path), 48000, root, diagnostics=source_load_diagnostics)
+    source_metrics = _audio_quality_metrics(src_48k, 48000)
+    source_metrics["input_non_finite_samples"] = float(source_load_diagnostics.get("non_finite_samples", 0))
     g_down = int(np.gcd(48000, sr))
     src_44k = resample_poly(src_48k, sr // g_down, 48000 // g_down).astype(np.float32)
     ref_44k, _ = sf.read(str(clean_ref_path), dtype="float32")
@@ -1311,6 +1459,10 @@ def run_seedvc_synthesis(
 
         wave_44k = np.concatenate(assembled).astype(np.float32)
 
+    generated_metrics = _audio_quality_metrics(wave_44k, sr)
+    if generated_metrics["non_finite_samples"] > 0:
+        raise RuntimeError("DiT/BigVGAN 输出包含 NaN 或 Inf，已中止 MP3 导出")
+
     # 5. High-precision resample 44.1kHz -> 48kHz & Transparent Studio Mastering Vocal Chain
     _emit_stage(progress_cb, "MASTERING", 86, "正在执行 48kHz 透明录音棚人声母带链（动态去齿音 / 光学压限 / 立体声 Plate）与 320kbps 编码...")
     g_up = int(np.gcd(sr, 48000))
@@ -1321,6 +1473,13 @@ def run_seedvc_synthesis(
         sr=48000,
         reverb_wet=reverb_wet,
     )
+    pre_guard_master_metrics = _audio_quality_metrics(mastered_stereo, 48000)
+    if pre_guard_master_metrics["non_finite_samples"] > 0:
+        raise RuntimeError("母带链输出包含 NaN 或 Inf，已中止 MP3 导出")
+    mastered_stereo, true_peak_before_guard, true_peak_guard_gain = _guard_true_peak(
+        mastered_stereo, ceiling_db=-2.0
+    )
+    master_metrics = _audio_quality_metrics(mastered_stereo, 48000)
 
     tmp_wav = out_dir / "_baked_vocal_48k.wav"
     baked_mp3 = out_dir / "baked_vocal.mp3"
@@ -1339,11 +1498,39 @@ def run_seedvc_synthesis(
     )
     tmp_wav.unlink(missing_ok=True)
 
+    mp3_metrics = _measure_encoded_mp3(baked_mp3, ff, sr=48000)
     elapsed = round(time.perf_counter() - t_start, 2)
-    rms_db = round(20.0 * np.log10(float(np.sqrt(np.mean(mastered_stereo ** 2))) + 1e-9), 2)
+    master_rms_db = round(20.0 * np.log10(float(np.sqrt(np.mean(mastered_stereo ** 2))) + 1e-9), 2)
+    f0_voiced = f0_alt_clean[f0_alt_clean > 1.0]
+    f0_summary = {
+        "voiced_ratio": round(float(np.mean(f0_alt_clean > 1.0)), 4),
+        "median_hz": round(float(np.median(f0_voiced)), 2) if len(f0_voiced) else 0.0,
+        "p10_hz": round(float(np.percentile(f0_voiced, 10)), 2) if len(f0_voiced) else 0.0,
+        "p90_hz": round(float(np.percentile(f0_voiced, 90)), 2) if len(f0_voiced) else 0.0,
+    }
+    quality_warnings: List[str] = []
+    if source_metrics["input_non_finite_samples"] > 0:
+        quality_warnings.append("dry_vocal 输入包含非有限采样，已置零清理")
+    if int(ref_stats.get("input_non_finite_samples", 0)) > 0:
+        quality_warnings.append("ref_vocal 输入包含非有限采样，已置零清理")
+    if reverb_wet_requested > 0.0:
+        quality_warnings.append("旧混响请求已停用；云端人声保持干声，避免随机卷积尾音增加颗粒")
+    if source_metrics["near_full_scale_pct"] > 0.01:
+        quality_warnings.append("dry_vocal 存在接近满刻度的采样，检查上游分离/导出是否削波")
+    selection_mode = str(ref_stats.get("selection", {}).get("mode", "unknown"))
+    if selection_mode != "singing":
+        quality_warnings.append(f"参考声纹未确认选中歌唱段，selection.mode={selection_mode}")
+    honk_pct = ref_stats.get("selection", {}).get("honk_pct")
+    if honk_pct is not None and float(honk_pct) >= 48.0:
+        quality_warnings.append(f"参考声纹挤嗓/鸭叫频段占比偏高：honk_pct={honk_pct}")
+    if mp3_metrics["clipped_sample_pct"] > 0.0:
+        quality_warnings.append("MP3 解码后检测到超过 0 dBFS 的采样")
+    if mp3_metrics["true_peak_dbtp"] > -1.0:
+        quality_warnings.append("MP3 编码后真峰值高于 -1 dBTP，建议降低成品电平")
     meta = {
         "engine": "seedvc_44k_dit_bigvgan_v2_studio",
         "model_mode": model_mode,
+        "finetuned_requested": bool(cfg.get("seedvcUseFinetuned", ft_checkpoint_path is not None)),
         "device": str(device),
         "dit_precision": str(dit_amp_dtype).replace("torch.", ""),
         "whisper_precision": "float32",
@@ -1356,8 +1543,26 @@ def run_seedvc_synthesis(
         "cfg_rate": cfg_rate,
         "pitch_shift_semitones": semi_shift,
         "reverb_wet": reverb_wet,
+        "reverb_wet_requested": reverb_wet_requested,
         "chunks_count": n_chunks,
-        "rms_db": rms_db,
+        "stage_metrics": {
+            "dry_input": source_metrics,
+            "clean_reference": ref_stats.get("audio_metrics", {}),
+            "dit_output_44k": generated_metrics,
+            "master_48k": master_metrics,
+            "encoded_mp3": mp3_metrics,
+        },
+        "f0_summary": f0_summary,
+        "quality_warnings": quality_warnings,
+        # Preserve the existing key for callers, but make it describe the actual MP3.
+        "rms_db": round(mp3_metrics["rms_db"], 2),
+        "master_rms_db": master_rms_db,
+        "mp3_sample_peak_dbfs": round(mp3_metrics["sample_peak_dbfs"], 2),
+        "mp3_true_peak_dbtp": round(mp3_metrics["true_peak_dbtp"], 2),
+        "mp3_clipped_sample_pct": round(mp3_metrics["clipped_sample_pct"], 6),
+        "mp3_duration_sec": round(mp3_metrics["duration_sec"], 3),
+        "pre_guard_true_peak_dbtp": round(20.0 * np.log10(true_peak_before_guard + 1e-12), 2),
+        "true_peak_guard_gain_db": round(20.0 * np.log10(true_peak_guard_gain + 1e-12), 2),
         "ref_stats": ref_stats,
         "f0_repair": {**rep_stats, **f0_san_stats},
         "elapsed_sec": elapsed,

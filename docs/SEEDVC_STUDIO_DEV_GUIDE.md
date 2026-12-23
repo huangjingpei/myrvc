@@ -92,7 +92,7 @@ flowchart TD
     "seedvcAutoCleanRef": true,
     "seedvcRefDereverb": true,
     "seedvcAutoF0Adjust": false,
-    "seedvcStudioReverbWet": 0.08,
+    "seedvcStudioReverbWet": 0.0,
     "seedvcVocalBitrateKbps": 320,
     "seedvcUseFinetuned": false
   }
@@ -123,7 +123,7 @@ flowchart TD
   --ref-vocal "D:\test\user_sample.wav" `
   --out-dir "D:\test\out_studio_v2" `
   --repo-root "D:\work\Retrieval-based-Voice-Conversion-WebUI" `
-  --config-json "{\"seedvcDiffusionSteps\":45,\"seedvcCfgRate\":0.65,\"seedvcAutoCleanRef\":true,\"seedvcRefDereverb\":true,\"seedvcStudioReverbWet\":0.08,\"seedvcVocalBitrateKbps\":320}"
+  --config-json "{\"seedvcDiffusionSteps\":45,\"seedvcCfgRate\":0.65,\"seedvcAutoCleanRef\":true,\"seedvcRefDereverb\":true,\"seedvcStudioReverbWet\":0.0,\"seedvcUseFinetuned\":false,\"seedvcVocalBitrateKbps\":320}"
 
 # 2) 使用专属微调权重对比（传入 --ft-checkpoint）
 .\.venv\Scripts\python.exe -u -m compute_agent.seedvc_cli `
@@ -131,7 +131,7 @@ flowchart TD
   --ref-vocal "D:\test\user_sample.wav" `
   --out-dir "D:\test\out_finetuned" `
   --ft-checkpoint "D:\test\seedvc_ft.pth" `
-  --config-json "{\"seedvcDiffusionSteps\":45,\"seedvcCfgRate\":0.65,\"seedvcStudioReverbWet\":0.08}"
+  --config-json "{\"seedvcDiffusionSteps\":45,\"seedvcCfgRate\":0.65,\"seedvcStudioReverbWet\":0.0}"
 ```
 
 独立运行单人专属微调：
@@ -168,12 +168,12 @@ print(ref_stats)
 
 | 参数键 (`synthesis_config`) | 范围 | Studio v2 生产默认值 | 作用与音质影响 |
 | :--- | :--- | :--- | :--- |
-| `seedvcDiffusionSteps` | `15 ~ 60` | **`45`** | 流匹配扩散步数。`<25` 高频粗糙带数码颗粒；`40~50` 泛音细腻平滑，A100 整曲约 65~85s |
-| `seedvcCfgRate` | `0.0 ~ 1.0` | **`0.65`** | 无分类器引导强度。过低（`<0.5`）音色像度与吐字轮廓变软；过高（`>=0.75`）易发硬/金属刺耳；`0.65` 兼顾清晰吐字与圆润自然 |
+| `seedvcDiffusionSteps` | `15 ~ 60` | **`45`** | 流匹配扩散步数；具体增加步数是否改善某首歌需对照试听，不以步数代替声源与参考检查 |
+| `seedvcCfgRate` | `0.0 ~ 1.0` | **`0.65`** | 无分类器引导强度。偏低会让音色像度与吐字轮廓变软；偏高容易发硬或金属化 |
 | `seedvcAutoCleanRef` | `bool` | **`true`** | 开启歌唱感知选段 + 75Hz HPF + 谐波门控去吸气/吸鼻涕 + `-18 dBFS` 真 RMS 对齐 |
 | `seedvcRefDereverb` | `bool` | **`true`** | 开启 Mel-Band-RoFormer **72% 湿 / 28% 干**混合去混响（去房间盒味同时保留胸声厚度） |
-| `seedvcStudioReverbWet` | `0.0 ~ 0.25` | **`0.08`** | 48kHz 母带短板式立体声混响（260Hz~4.8kHz）。`0.08` 在后台 Web 试听自然融合，叠加 Android 端也绝不发糊 |
-| `seedvcUseFinetuned` | `bool` | **`false`** | `false` = 纯官方 44.1kHz Singing DiT（Zero-Shot）+ 歌唱参考清洗；`true` = 加载用户个人 `seedvc_ft.pth` |
+| `seedvcStudioReverbWet` | legacy 字段 | 云端固定干声 | 非零旧值会被忽略并写入 `quality_warnings`；原随机卷积尾音可能给辅音增加颗粒 |
+| `seedvcUseFinetuned` | `bool` | **`false`** | 默认用官方 44.1kHz Singing DiT；只有确认该微调权重听感正常后才显式设为 `true` |
 | `seedvcAutoF0Adjust` | `bool` | **`false`** | **唱歌务必保持 `false`**（开启会强行平移音高导致与伴奏跑调） |
 | `seedvcPitchShift` | `-12 ~ +12` | **`0`** | 人工半音移调（跨性别翻唱才需 `±12`，平时保持 `0`） |
 | `seedvcVocalBitrateKbps` | `192 ~ 320` | **`320`** | 输出 `baked_vocal.mp3` 恒定码率（48kHz 立体声） |
@@ -219,21 +219,21 @@ print(ref_stats)
 ### Stage 4：静音感知乐句分块 + 零漂移 Overlap-Discard + BF16 DiT + BigVGAN v2
 - **静音感知分块（`_plan_silence_aware_chunks`）**：在每块 `[55%..95%]` 区间内搜索 5 帧平滑 RMS 最低的乐句间静音谷底作为切分点，**绝不在歌词字词中间硬切**。
 - **严格零采样漂移拼接**：每块向左右各延伸约 `0.75s` 重叠上下文送入 DiT；`prev_tail` 取自上一段切分点 `s_ed` **之后**的右侧重叠区 `[s_ed : s_ed + xfade_len]`，与下一段起始 `[s_st : s_st + xfade_len]` 同帧对齐做 `93ms` 升余弦交叉淡化。总输出帧数与原曲 **0 采样误差**，保证双轨播放严丝合缝。
-- **精度与声码器**：Ampere 及以上显卡（如 A100）自动启用 `torch.bfloat16` autocast 跑 DiT 45 步流匹配（与 FP32 同指数位宽、零溢出）；BigVGAN v2 固定在 FP32 下还原 44.1kHz 波形。
+- **精度与声码器**：Ampere 及以上显卡（如 A100）自动启用 `torch.bfloat16` autocast 跑 DiT 45 步流匹配；BigVGAN v2 固定在 FP32 下还原 44.1kHz 波形。
 
 ### Stage 5：透明录音棚 48kHz 母带人声链（`apply_studio_vocal_chain`）
 44.1kHz 经 `scipy.signal.resample_poly` 高精度升采样至 48kHz 后，执行 5 步透明润色：
 1. **自适应相对前瞻静音门控**：门限按本曲 `src_dry` 有效中位响度相对计算（`-36.5 dB` 关 / `-23.1 dB` 开），配 `15ms` 前瞻与 `200ms` 平滑释放——既清零乐句间扩散底噪，又绝不切碎 `-32 dB` 轻唱老歌的辅音起音。
-2. **克制单次音乐化 EQ**：`80Hz` 4 阶 HPF → `-0.8 dB@250Hz (Q=1.0)` → `+1.0 dB@3.2kHz (Q=0.9)` → `+0.8 dB@10kHz (S=0.7)`。独立试听饱满通透，且与 Android 端默认 `StudioVocalChain::Natural`（`-1.5dB@280Hz, -1.2dB@3.2kHz, +1.2dB@10kHz`）叠加后仍保持自然平衡、绝不发薄发刺。
+2. **中性 EQ**：`80Hz` 4 阶 HPF → `-0.8 dB@250Hz (Q=1.0)`；取消 `3.2kHz` presence 和 `10kHz` shelf 提升，避免模型高频伪影被宽带推高或被播放器再次处理。
 3. **动态分频去齿音（`_dynamic_deesser`）**：零相位提取 `6.2~9.5kHz`，仅当齿音能量占比 `>24%` 且超门限时平滑衰减最多 `3.0 dB`，杜绝尖刺 `s/sh/ch`。
-4. **软拐点光学压限（`_soft_compressor`）**：`-20 dB` 阈值、`2.0:1` 压缩比、`6 dB` Soft-Knee、`+1.0 dB` makeup，平滑主副歌动态。
+4. **轻度软拐点压缩（`_soft_compressor`）**：`-20 dB` 阈值、`1.6:1` 压缩比、`6 dB` Soft-Knee、`+0.5 dB` makeup，保留主副歌动态，减少发紧感。
 5. **相对响度 1:1 对齐 + 封顶防削波 + Plate 混响**：
    - 使用相对 `act_mask`（`ref_rms >= 0.25 * p90`）将有效 RMS 1:1 对齐原唱干声，**严格匹配 `accomp.mp3` 伴奏比例**；
-   - 同时设立 **`-13.5 dBFS` 有效响度保护封顶** 与 `knee=0.78 / ceil=0.89` 透明软限幅，彻底杜绝高响度曲目被顶到 `-7 dB` 削波发脆；
-   - 叠加 `260Hz~4.8kHz` 短板式立体声混响（默认 `wet=0.08`, `decay=1.05s`, `predelay=24ms`）。
+   - 同时设立 **`-13.5 dBFS` 有效响度保护封顶**、透明软限幅和 MP3 编码前 `-2 dBTP` 余量，降低编码后过载风险；
+   - 默认不叠加随机卷积混响；需要空间感时在混音端添加可控混响。
 
 ### Stage 6：320kbps 立体声 MP3 导出与 `meta.json`
-使用 `ffmpeg -ar 48000 -ac 2 -c:a libmp3lame -b:a 320k` 编码为 `baked_vocal.mp3`，并写入全链路可观测 `meta.json`。
+使用 `ffmpeg -ar 48000 -ac 2 -c:a libmp3lame -b:a 320k` 编码为 `baked_vocal.mp3`，再解码成 PCM 测量实际成品的 RMS、样本峰值、4x 过采样真峰值和削波样本比例，并写入 `meta.json`。
 
 ---
 
@@ -245,7 +245,7 @@ print(ref_stats)
 | **参考杂音与电平** | 单次喷麦把 `clean_ref` 压到 `-26.41 dB`；末尾硬切截断尾字；去混响 100% 干涩 + 破坏性 EQ | 谐波门控剔除吸气/吸鼻涕 + 完整乐句收尾 + 72% 混合去混响 + 零 EQ + 真有效 RMS 对齐 `-18 dB` | `mel2` 满信噪比驱动，底噪与电音颗粒大幅下降 |
 | **输入电平与 F0** | `-32 dB` 轻歌直接进 RMVPE 产生 11 半音跳变；句尾气声假八度飙到 `364 Hz` 导致“由”字发怪 | 编码器专用 `-18 dBFS` 工作副本 + `sanitize_singing_f0` 清除尾音假尖叫与 1~3 帧毛刺 | 消除句尾怪音与高音颤抖/破音，保留真实颤音 |
 | **语义与分块** | FP16 Whisper + 30s 边缘帧；固定分块拦腰切进歌词（如 `23.55s`） | **FP32 Whisper 留中滑窗 `[5s..25s]`** + **BF16 DiT** + 静音边界分块 + **零漂移拼接** | 吐字连贯无断层，整曲 0 采样漂移 |
-| **母带与端侧协同** | 云端双重 EQ 叠 Android 端 `StudioVocalChain` = `-6dB` 挖坑 + `+4.5dB` 刺耳；高响度歌被顶到 `-7.26 dB` 削波 | 相对前瞻门控 + 单次克制 EQ + 动态去齿音 + Soft-Knee 压限 + `-13.5 dB` 封顶保护 | 无论 Web 试听还是 Android 双轨播放均圆润通透、无削波 |
+| **母带与端侧协同** | 云端与播放端重复提升 presence/air，叠加压缩会让声音发紧发刺 | 中性 EQ + 轻压缩 + 默认干声 + 编码前真峰值余量 | 云端 MP3 不预加高频亮度或人工混响尾音 |
 | **专属微调车道** | 旧版 OpenVoiceV2 传 `torch.device` 静默崩溃回退破相扰动；微调破坏 256 档 F0 表 | 修复 `device="cuda:0"` + 冻结 `length_regulator` + EMA + 歌唱优选切片 | 后续启用个人微调不再出现电音/鸭叫/高音捏脖子 |
 | **稳定性与内存** | 健康检查导入重型库致内存慢涨；Windows 驱动异常时子进程静默死锁 | `importlib.util.find_spec` 零导入检测 + 5s Watchdog 自动强杀 + 子进程退出回收 | 算力机 7×24 长期运行零内存泄漏、零卡死 |
 
@@ -264,11 +264,15 @@ print(ref_stats)
 | `engine` | `"seedvc_44k_dit_bigvgan_v2_studio"` | 若不是此值，说明算力机未拉取最新代码或未重启 |
 | `model_mode` | `"zero_shot"`（推荐） | 若为 `"finetuned"`，先确认是否使用了旧版有 bug 的微调权重 |
 | `dit_precision` / `whisper_precision` | `"bfloat16"` / `"float32"` | A100 上应为 `bfloat16` + `float32` |
-| `ref_stats.rms_db` | **`-21.0 ~ -16.5 dB`** | 若 `< -23 dB`，参考声纹欠驱动；若 `> -14 dB`，参考声纹过爆 |
+| `ref_stats.active_rms_db` | **约 `-20 ~ -16 dBFS`** | 该值对有效发声帧测量；整体 `ref_stats.rms_db` 会随乐句静音比例变化 |
 | `ref_stats.duration_sec` | **`13.5 ~ 18.5s`** | `< 6s` 说明用户原录音有效发声极少或严重静音 |
 | `ref_stats.selection.mode` | `"singing"`（有唱段时） | 若用户有唱歌却显示 `"speech"`，检查 `sustained` 与 `honk_pct` |
 | `ref_stats.selection.honk_pct` | **`< 48%`** | `> 55%` 说明用户全段录音普遍挤嗓/偏尖，需重新录干声 |
-| `rms_db`（成品 MP3） | **`-26.0 ~ -13.5 dB`**（贴合原唱干声） | 若 `> -12.0 dB` 可能接近削波；若比原唱干声低 `>4 dB` 需查门控 |
+| `rms_db`（成品 MP3 解码后） | **`-26.0 ~ -13.5 dB`**（贴合原唱干声） | 若 `> -12.0 dB` 可能接近削波；若比原唱干声低 `>4 dB` 需查门控 |
+| `mp3_true_peak_dbtp` / `mp3_clipped_sample_pct` | 建议真峰值低于 `-1.0 dBTP`，削波比例为 `0` | 若编码后真峰值越过 `0 dBTP` 或削波比例非零，检查母带余量 |
+| `stage_metrics` | 有 `dry_input`、`clean_reference`、`dit_output_44k`、`master_48k`、`encoded_mp3` 五段数据 | 首次出现峰值/响度异常的阶段就是优先排查点 |
+| `quality_warnings` | 空列表 | 非空时按提示检查削波、参考段选择或 MP3 编码后峰值 |
+| `f0_summary` | 有稳定的 voiced ratio 和中位 F0 | voiced ratio 极低或分位跨度异常时回听对应干声与 F0 轨迹 |
 | `f0_repair.tail_glitches_zeroed` | `0 ~ 80` 正常 | 数值极高说明原唱干声气声/混响/伴奏残留较重 |
 
 ### 第 2 步：直接试听 `clean_ref.wav`（最关键！）
@@ -327,7 +331,7 @@ for label, p in [
 | :--- | :--- | :--- |
 | **声音发薄、发刺、发脆、有金属感** | 1) 算力机未更新仍跑老双层 EQ；2) `cfg_rate` 过高（`>=0.75`）；3) Android 端叠加了 `StudioVocalChain::Bright` 或 `Natural` | 检查 `meta.json` 的 `engine` 是否为 `studio`；将 `cfg_rate` 保持 `0.60~0.65`；在手机端调音页将润色链切为 **关闭（Off）** 做 A/B 盲听对比 |
 | **声音发闷、发糊、像蒙了层布** | 1) `clean_ref.wav` 房间混响过重或近讲太闷；2) `seedvcRefDereverb=false` 未开去混响；3) `2.5k~5k` 占比 `< 1.5%` | 听 `clean_ref.wav`，确认 `seedvcRefDereverb=true`；检查用户原始录音是否离麦太近导致严重近讲效应 |
-| **个别字吐字不清、怪音、粘连** | 1) 原唱干声本身重度烟嗓/伴奏残留/和声干扰；2) 句尾气声 F0 假跳变；3) `cfg_rate` 过低（`<0.55`） | 先听同秒数 `dry_vocal.mp3` 排除原唱本身含糊；检查 `meta.json` `f0_repair`；把 `cfg_rate` 维持在 `0.65`、`steps=45` |
+| **个别字吐字不清、怪音、粘连** | 1) 原唱干声本身重度烟嗓/伴奏残留/和声干扰；2) 句尾气声 F0 假跳变；3) 引导强度不合适 | 先对比 `dry_vocal.mp3`、`clean_ref.wav` 和 `dit_output_44k` 阶段指标，再检查 `meta.json` `f0_repair`；参数对照时固定其余链路并做同段 A/B |
 | **副歌高音发颤、捏脖子、鸭叫** | 1) `clean_ref.wav` 选到了低音朗读段或挤嗓段；2) `seedvcUseFinetuned=true` 加载了旧版损坏微调权重 | 听 `clean_ref.wav` 确认 `mode="singing"` 且 `honk_pct < 48%`；确保 `seedvcUseFinetuned=false`（或用 Studio v2 `seedvc_trainer.py` 重新微调后再启用） |
 | **音色不像用户本人** | 1) 用户原始 5 分钟录音本身没有唱歌段、全为极轻朗读；2) 歌曲音域与用户跨度过大（如男唱女高音未移调） | 听 `clean_ref.wav` 是否像本人；若跨性别翻唱需设 `seedvcPitchShift`（`±12`）；若用户录音优质可重训 Studio v2 专属微调权重后开启 `seedvcUseFinetuned=true` |
 | **某首歌音量爆音失真或声音特别小** | 1) 成品 MP3 与伴奏轨混音后超 0 dBFS 触发手机端 `ProgramMixer` 软限幅；2) 原唱干声本身特别轻（`-30 dB`） | 检查 `baked_mp3` 的 `clip%` 与 `rms_db` 是否贴合 `dry_vocal`；确认手机端 `aiVocalVolume` 与 `accompVolume` 未同时拉超 `1.0` |
