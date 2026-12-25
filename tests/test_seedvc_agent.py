@@ -19,11 +19,14 @@ from compute_agent.app import create_app
 from compute_agent.auth import AgentAuthConfig, compute_signature
 from compute_agent.cache_cleaner import CacheCleaner, validate_managed_synth_key
 from compute_agent.seedvc_engine import (
-    _crossfade,
     _audio_quality_metrics,
+    _build_source_vocal_gate,
+    _crossfade,
+    _dynamic_harshness_tamer,
     _estimate_true_peak,
     _guard_true_peak,
     _plan_silence_aware_chunks,
+    _subtle_analog_warmth,
     apply_studio_vocal_chain,
     check_seedvc_models_status,
     prepare_clean_user_reference,
@@ -299,6 +302,92 @@ class SeedVcComputeAgentTest(unittest.TestCase):
         self.assertEqual(metrics["duration_sec"], 1.0)
         self.assertGreater(metrics["sample_peak_dbfs"], -3.0)
         self.assertEqual(metrics["non_finite_samples"], 0.0)
+
+    def test_f0_long_note_jitter_stabilizer(self) -> None:
+        # Sustained 220Hz long note contaminated with 22Hz high-frequency micro-tremor (+-0.35 semitones)
+        n = 160
+        t = np.arange(100, dtype=np.float64) / 100.0
+        f0 = np.zeros(n, dtype=np.float32)
+        rms = np.zeros(n, dtype=np.float32)
+        jitter_st = 0.35 * np.sin(2.0 * np.pi * 22.0 * t)
+        f0[20:120] = (220.0 * (2.0 ** (jitter_st / 12.0))).astype(np.float32)
+        rms[20:120] = 0.20
+
+        raw_std = float(np.std(f0[30:110]))
+        clean_f0, stats = sanitize_singing_f0(f0, rms, stabilize_jitter=True)
+        clean_std = float(np.std(clean_f0[30:110]))
+
+        self.assertGreater(stats["jitter_frames_stabilized"], 60)
+        self.assertLess(clean_std, raw_std * 0.35)
+        self.assertAlmostEqual(float(np.median(clean_f0[30:110])), 220.0, delta=1.0)
+
+    def test_f0_guided_intro_gate_mutes_bleed_preserves_long_tail(self) -> None:
+        sr = 48000
+        total_sec = 6
+        n = sr * total_sec
+        t = np.arange(n, dtype=np.float32) / sr
+        rng = np.random.default_rng(123)
+
+        # Source dry vocal:
+        #   0.0..2.0s: -28 dB instrumental intro bleed (no vocal F0)
+        #   2.0..4.5s: active singing at 240Hz
+        #   4.5..5.2s: smooth long sustained decaying vocal tail
+        #   5.2..6.0s: faint residual room noise
+        src_dry = np.zeros(n, dtype=np.float32)
+        src_dry[: sr * 2] = (0.032 * rng.standard_normal(sr * 2)).astype(np.float32)
+        src_dry[sr * 2 : int(sr * 4.5)] = (0.22 * np.sin(2.0 * np.pi * 240.0 * t[sr * 2 : int(sr * 4.5)])).astype(np.float32)
+        tail_n = int(sr * 0.7)
+        tail_env = np.linspace(0.22, 0.025, tail_n, dtype=np.float32)
+        src_dry[int(sr * 4.5) : int(sr * 5.2)] = tail_env * np.sin(2.0 * np.pi * 240.0 * t[int(sr * 4.5) : int(sr * 5.2)])
+        src_dry[int(sr * 5.2) :] = (0.002 * rng.standard_normal(n - int(sr * 5.2))).astype(np.float32)
+
+        # Simulated Seed-VC output with ugly hallucinated intro noise + real singing + tail
+        vc_raw = src_dry.copy()
+        vc_raw[: sr * 2] = (0.14 * rng.standard_normal(sr * 2)).astype(np.float32)
+
+        # 100Hz F0 track: voiced only during [2.0s .. 5.05s]
+        f0_100 = np.zeros(total_sec * 100, dtype=np.float32)
+        f0_100[200:505] = 240.0
+
+        gate, g_stats = _build_source_vocal_gate(src_dry, sr=sr, f0_100=f0_100)
+        self.assertGreater(g_stats["intro_muted_frames"], 100)
+        self.assertAlmostEqual(g_stats["first_voiced_sec"], 2.0, delta=0.05)
+
+        out = apply_studio_vocal_chain(vc_raw, src_dry, sr=sr, f0_100=f0_100, enhance_tone=True)
+        intro_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(out[: int(sr * 1.5), 0] ** 2))) + 1e-9)
+        tail_rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(out[int(sr * 4.5) : int(sr * 5.1), 0] ** 2))) + 1e-9)
+
+        # Intro bleed hallucination must be silenced (< -55 dBFS), while held tail stays intact (> -30 dBFS)
+        self.assertLess(intro_rms_db, -55.0)
+        self.assertGreater(tail_rms_db, -30.0)
+
+    def test_harshness_tamer_and_analog_warmth_integrity(self) -> None:
+        sr = 48000
+        t = np.arange(sr * 2, dtype=np.float32) / sr
+
+        # Metallic 3.6kHz resonant tone should be smoothly tamed; warm 220Hz tone untouched
+        harsh_sig = (0.18 * np.sin(2.0 * np.pi * 3600.0 * t)).astype(np.float32)
+        warm_sig = (0.18 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+        tamed_harsh = _dynamic_harshness_tamer(harsh_sig, sr=sr)
+        tamed_warm = _dynamic_harshness_tamer(warm_sig, sr=sr)
+        harsh_ratio = float(np.sqrt(np.mean(tamed_harsh ** 2)) / np.sqrt(np.mean(harsh_sig ** 2)))
+        warm_ratio = float(np.sqrt(np.mean(tamed_warm ** 2)) / np.sqrt(np.mean(warm_sig ** 2)))
+        self.assertLess(harsh_ratio, 0.96)
+        self.assertGreater(harsh_ratio, 0.70)
+        self.assertGreater(warm_ratio, 0.99)
+
+        # Analog warmth adds subtle 2nd harmonic (440Hz) with zero DC offset or clipping
+        warmed = _subtle_analog_warmth(warm_sig, sr=sr)
+        self.assertTrue(np.all(np.isfinite(warmed)))
+        self.assertLess(abs(float(np.mean(warmed))), 1e-4)
+        spec = np.abs(np.fft.rfft(warmed))
+        freqs = np.fft.rfftfreq(len(warmed), d=1.0 / sr)
+        f1 = float(spec[np.argmin(np.abs(freqs - 220.0))])
+        f2 = float(spec[np.argmin(np.abs(freqs - 440.0))])
+        h2_db = 20.0 * np.log10((f2 + 1e-9) / (f1 + 1e-9))
+        self.assertGreater(h2_db, -55.0)
+        self.assertLess(h2_db, -38.0)
 
 
 if __name__ == "__main__":

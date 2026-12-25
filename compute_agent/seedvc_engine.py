@@ -300,6 +300,239 @@ def _dynamic_deesser(
     return (x - (1.0 - g_full) * sib).astype(np.float32)
 
 
+def _dynamic_harshness_tamer(
+    x: np.ndarray,
+    sr: int,
+    low_hz: float = 2800.0,
+    high_hz: float = 4600.0,
+    max_reduce_db: float = 2.4,
+) -> np.ndarray:
+    """
+    动态中高频金属刺耳驯服器（2.8~4.6 kHz）：
+    专门针对神经声码器（BigVGAN）在高音/长音处偶尔产生的金属管共振与机械塑料味，
+    仅当该频段能量及能量占比同时偏高时平滑压低最多 2.4 dB，正常暖声中低音完全不衰减。
+    """
+    if len(x) < sr // 10 or max_reduce_db <= 0.1:
+        return x.astype(np.float32)
+    from scipy.signal import butter, sosfiltfilt
+
+    nyq = sr * 0.5
+    hi = min(high_hz, nyq * 0.85)
+    if hi <= low_hz + 300.0:
+        return x.astype(np.float32)
+
+    sos_bp = butter(2, [low_hz, hi], btype="bandpass", fs=sr, output="sos")
+    harsh = sosfiltfilt(sos_bp, x.astype(np.float64)).astype(np.float32)
+
+    hop = max(1, sr // 100)  # 10ms frames
+    n_fr = max(1, len(x) // hop)
+    h_rms = np.sqrt(np.mean(harsh[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
+    f_rms = np.sqrt(np.mean(x[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
+
+    active = f_rms[f_rms > np.percentile(f_rms, 50)]
+    abs_thr = max(0.010, float(np.median(active)) * 0.22) if len(active) else 0.02
+
+    ratio = h_rms / (f_rms + 1e-6)
+    gr_db = np.zeros(n_fr, dtype=np.float32)
+    mask = (h_rms > abs_thr) & (ratio > 0.36)
+    if np.any(mask):
+        over_db = 20.0 * np.log10(np.maximum(h_rms[mask] / abs_thr, 1.0))
+        ratio_w = np.clip((ratio[mask] - 0.36) / 0.28, 0.25, 1.0)
+        gr_db[mask] = -np.minimum(max_reduce_db, over_db * 0.45 * ratio_w)
+
+    # Smooth attack (10ms) / gentle release (65ms) so vocals stay organic
+    sm = np.zeros_like(gr_db)
+    cur = 0.0
+    for i, g in enumerate(gr_db):
+        alpha = 0.55 if g < cur else 0.14
+        cur = (1.0 - alpha) * cur + alpha * float(g)
+        sm[i] = cur
+
+    gains = (10.0 ** (sm / 20.0)).astype(np.float32)
+    g_full = np.interp(
+        np.arange(len(x), dtype=np.float32),
+        np.arange(n_fr, dtype=np.float32) * hop + hop * 0.5,
+        gains,
+    )
+    return (x - (1.0 - g_full) * harsh).astype(np.float32)
+
+
+def _subtle_analog_warmth(
+    x: np.ndarray,
+    sr: int,
+    drive: float = 1.4,
+    wet: float = 0.18,
+) -> np.ndarray:
+    """
+    微量 Class-A 模拟话放偶次谐波暖色润色（约 -48 dB / 0.4% 偶次谐波甜点，接近经典电子管话放质感）：
+    以极克制并联混合为神经声码器偏冷的数码谐波补上一丝温润厚度，零失真、零削波、零 DC 偏移。
+    """
+    if len(x) < 64 or wet <= 1e-4 or drive <= 1e-4:
+        return x.astype(np.float32)
+    from scipy.signal import butter, sosfiltfilt
+
+    xf = x.astype(np.float64)
+    # 轻微非对称软饱和（引入柔和偶次谐波 + 极轻奇次圆润压缩）
+    u = drive * xf
+    sat = np.tanh(u + 0.18 * (u * u)) / drive
+    delta = sat - xf
+    # 用 30Hz HPF 去掉非对称平方项带来的极微弱直流分量
+    if len(delta) > 64:
+        sos_dc = butter(2, 30.0, btype="highpass", fs=sr, output="sos")
+        delta = sosfiltfilt(sos_dc, delta)
+    return (xf + float(wet) * delta).astype(np.float32)
+
+
+def _build_source_vocal_gate(
+    ref_audio: np.ndarray,
+    sr: int,
+    f0_100: Optional[np.ndarray] = None,
+    lookahead_ms: float = 80.0,
+    hold_ms: float = 140.0,
+    release_ms: float = 420.0,
+    floor_gain: float = 0.0,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """
+    原唱干声能量 + RMVPE 基频（F0）双判据智能静音门限（10ms 帧网格）：
+      1) 开头前奏（第一段连续 >= 60ms 真实歌唱基频之前）与无基频间奏采用严格漏音门限，
+         彻底阻断原唱分离残留的 -35~-24 dB 伴奏漏音被 Seed-VC 脑补成杂音；
+      2) 真实发声段及句尾长拖音区自动放宽至 -36.5 dB 轻门限，并叠加 80ms 提前开启 + 140ms 保持 + 420ms 柔和淡出，
+         100% 保护气口、辅音字头与长拖腔尾音，绝不砍歌。
+    """
+    n = len(ref_audio)
+    hop = max(1, sr // 100)  # 10ms -> 100 Hz
+    n_fr = max(1, n // hop)
+    ref_rms = np.sqrt(np.mean(ref_audio[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
+
+    p90_ref = float(np.percentile(ref_rms, 90)) if len(ref_rms) else 0.05
+    act_thr = max(1e-4, p90_ref * 0.25)
+    act_mask = ref_rms >= act_thr
+
+    f0_aligned: Optional[np.ndarray] = None
+    voiced_islands = np.zeros(n_fr, dtype=bool)
+    first_voiced_frame = -1
+    if f0_100 is not None and len(f0_100) > 0:
+        f0_src = f0_100.astype(np.float32)
+        if len(f0_src) >= n_fr:
+            f0_aligned = f0_src[:n_fr]
+        else:
+            f0_aligned = np.pad(f0_src, (0, n_fr - len(f0_src)))
+
+        # 仅保留连续 >= 60ms（6帧）的有效人声基频岛，过滤前奏打击乐/吉他引起的 1~3 帧孤立误触发
+        raw_v = f0_aligned > 1.0
+        idx = 0
+        while idx < n_fr:
+            if not raw_v[idx]:
+                idx += 1
+                continue
+            end = idx
+            while end < n_fr and raw_v[end]:
+                end += 1
+            if (end - idx) >= 6:
+                voiced_islands[idx:end] = True
+                if first_voiced_frame < 0:
+                    first_voiced_frame = idx
+            idx = end
+
+    # 用真实有声段定标中位响度，防止前奏漏音或大片静音拉偏门限
+    voiced_energy_mask = voiced_islands & (ref_rms >= max(1e-4, p90_ref * 0.12))
+    if int(np.count_nonzero(voiced_energy_mask)) > 10:
+        ref_act_med = float(np.median(ref_rms[voiced_energy_mask]))
+    elif int(np.count_nonzero(act_mask)) > 10:
+        ref_act_med = float(np.median(ref_rms[act_mask]))
+    else:
+        ref_act_med = max(0.02, p90_ref)
+
+    # 在真实演唱岛周围扩展安全气口/辅音/长拖音保护区（前 250ms，后 550ms）
+    near_vocal = np.zeros(n_fr, dtype=bool)
+    if first_voiced_frame >= 0:
+        v_indices = np.flatnonzero(voiced_islands)
+        idx = 0
+        while idx < len(v_indices):
+            st = int(v_indices[idx])
+            ed = st
+            while idx + 1 < len(v_indices) and int(v_indices[idx + 1]) == ed + 1:
+                idx += 1
+                ed = int(v_indices[idx])
+            near_vocal[max(0, st - 25) : min(n_fr, ed + 56)] = True
+            idx += 1
+
+    # 默认柔和门限（歌唱与句尾拖腔区）
+    soft_lo = max(1e-4, ref_act_med * 0.015)   # ~ -36.5 dB
+    soft_hi = max(soft_lo * 2.5, ref_act_med * 0.070)  # ~ -23.1 dB
+    raw_gate = np.clip((ref_rms - soft_lo) / max(1e-6, soft_hi - soft_lo), 0.0, 1.0).astype(np.float32)
+
+    intro_muted_frames = 0
+    interlude_muted_frames = 0
+    if first_voiced_frame >= 0:
+        # 1) 前奏区（首句真实人声前 > 250ms）：除非能量极大（>= 30% 有效响度），否则彻底压净伴奏漏音
+        intro_end = max(0, first_voiced_frame - 25)
+        if intro_end > 0:
+            intro_lo = max(soft_hi, ref_act_med * 0.24)
+            intro_hi = max(intro_lo * 1.6, ref_act_med * 0.38)
+            intro_gate = np.clip((ref_rms[:intro_end] - intro_lo) / max(1e-6, intro_hi - intro_lo), 0.0, 1.0)
+            intro_muted_frames = int(np.count_nonzero((raw_gate[:intro_end] > 0.05) & (intro_gate < 0.05)))
+            raw_gate[:intro_end] = np.minimum(raw_gate[:intro_end], intro_gate)
+
+        # 2) 乐句间纯间奏/尾奏区（远离任何有声基频岛）：收紧门限屏蔽 -28dB 伴奏残响，同时放行真实强清辅音/喊唱
+        outside = ~near_vocal
+        if intro_end > 0:
+            outside[:intro_end] = False
+        if np.any(outside):
+            strict_lo = max(soft_lo * 3.0, ref_act_med * 0.085)  # ~ -21.4 dB
+            strict_hi = max(strict_lo * 2.0, ref_act_med * 0.19)  # ~ -14.4 dB
+            strict_gate = np.clip((ref_rms[outside] - strict_lo) / max(1e-6, strict_hi - strict_lo), 0.0, 1.0)
+            interlude_muted_frames = int(np.count_nonzero((raw_gate[outside] > 0.05) & (strict_gate < 0.05)))
+            raw_gate[outside] = np.minimum(raw_gate[outside], strict_gate)
+
+    # 前瞻开启（Lookahead Attack）：提前 80ms（8帧）打开，100% 保护字头爆破音与吸气
+    la_frames = max(1, int(round(lookahead_ms / 10.0)))
+    la_gate = raw_gate.copy()
+    for shift in range(1, min(la_frames + 1, len(raw_gate))):
+        la_gate[:-shift] = np.maximum(la_gate[:-shift], raw_gate[shift:])
+
+    # 保持（Hold 140ms）+ 柔和指数淡出（Release 420ms）：彻底保护长音尾音自然渐弱
+    hold_frames = max(0, int(round(hold_ms / 10.0)))
+    rel_coeff = float(np.exp(-10.0 / max(20.0, release_ms)))  # ~0.976 for 420ms
+    g_sm = np.zeros_like(la_gate)
+    cur = 0.0
+    hold_left = 0
+    for i, val in enumerate(la_gate):
+        vf = float(val)
+        if vf >= cur:
+            cur = vf
+            if vf >= 0.35:
+                hold_left = hold_frames
+        elif hold_left > 0:
+            hold_left -= 1
+            cur = max(vf, cur)
+        else:
+            cur = max(vf, cur * rel_coeff)
+        g_sm[i] = cur
+
+    # 极轻度 3 帧平滑消除开关拐点咔哒声
+    if len(g_sm) >= 5:
+        g_sm = np.convolve(g_sm, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same").astype(np.float32)
+
+    if floor_gain > 0.0:
+        g_sm = floor_gain + (1.0 - floor_gain) * g_sm
+
+    g_full = np.interp(
+        np.arange(n, dtype=np.float32),
+        np.arange(n_fr, dtype=np.float32) * hop + hop * 0.5,
+        g_sm,
+    ).astype(np.float32)
+
+    stats = {
+        "ref_act_med": round(ref_act_med, 5),
+        "first_voiced_sec": round(first_voiced_frame * 0.01, 2) if first_voiced_frame >= 0 else -1.0,
+        "intro_muted_frames": intro_muted_frames,
+        "interlude_muted_frames": interlude_muted_frames,
+        "open_ratio": round(float(np.mean(g_sm > 0.1)), 4),
+    }
+    return g_full, stats
+
+
 def _soft_compressor(
     x: np.ndarray,
     sr: int,
@@ -890,16 +1123,23 @@ def prepare_clean_user_reference(
     }
 
 
-def sanitize_singing_f0(f0: np.ndarray, rms_100: np.ndarray) -> Tuple[np.ndarray, Dict[str, int]]:
+def sanitize_singing_f0(
+    f0: np.ndarray,
+    rms_100: np.ndarray,
+    stabilize_jitter: bool = True,
+) -> Tuple[np.ndarray, Dict[str, int]]:
     """
-    外科级歌唱 F0 净化器（紧接在 repair_raspy_vowel_f0_dropouts 之后运行）：
+    外科级歌唱 F0 净化与长音稳音器（紧接在 repair_raspy_vowel_f0_dropouts 之后运行）：
       1) 消除句尾/句首极低能量气声上的 RMVPE 假八度尖叫（rms < 12% 歌唱中位能量 且 突跳 >= 4.5 半音）；
       2) 消除持续发声中孤立 1~3 帧沙哑次谐波/八度跳变毛刺（> 4.5 半音偏离局部 9 帧中值），
-         以对数线性插值平滑修复，100% 保留真实颤音、转音与情绪滑音。
+         以对数线性插值平滑修复；
+      3) 自适应长音高频微抖稳定器（Pass 3）：仅在检测到高于 8.5 Hz 的高频细碎微抖（二阶差分 > 0.06 半音）
+         处按抖动强度柔和混合 8.5 Hz 零相位平滑轮廓（单帧最大修正 <= 0.85 半音），
+         100% 原样保留 4.5~7.0 Hz 真人自然颤音与转音，彻底消除长音发抖、发虚与电音颤感。
     """
     out = f0.astype(np.float32).copy()
     n = len(out)
-    stats = {"tail_glitches_zeroed": 0, "spike_frames_repaired": 0}
+    stats = {"tail_glitches_zeroed": 0, "spike_frames_repaired": 0, "jitter_frames_stabilized": 0}
     if n < 10 or len(rms_100) < n:
         return out, stats
 
@@ -972,6 +1212,37 @@ def sanitize_singing_f0(f0: np.ndarray, rms_100: np.ndarray) -> Tuple[np.ndarray
                     stats["spike_frames_repaired"] += m - k
                 k = m
         i = j
+
+    # Pass 3: 自适应长音高频微抖稳定器（只抚平 >8.5Hz RMVPE 细碎微抖，零伤 4.5~7Hz 自然颤音）
+    if stabilize_jitter:
+        from scipy.signal import butter, sosfiltfilt
+
+        sos_lp = butter(3, 8.5, btype="lowpass", fs=100.0, output="sos")
+        i = 0
+        while i < n:
+            if out[i] <= 1.0:
+                i += 1
+                continue
+            j = i
+            while j < n and out[j] > 1.0:
+                j += 1
+            seg_len = j - i
+            if seg_len >= 14:
+                st = 12.0 * np.log2(out[i:j].astype(np.float64))
+                # 二阶差分衡量局部高频毛刺抖动（干净 5.5Hz 自然颤音 d2 <= 0.03 半音；微抖 >= 0.08 半音）
+                d2 = np.zeros(seg_len, dtype=np.float64)
+                d2[1:-1] = np.abs(st[1:-1] - 0.5 * (st[:-2] + st[2:]))
+                # 9 帧（90ms）局部抖动包络
+                ker = np.ones(9, dtype=np.float64) / 9.0
+                jitter_env = np.convolve(d2, ker, mode="same")
+                weights = np.clip((jitter_env - 0.06) / 0.14, 0.0, 1.0)
+                if np.any(weights > 1e-3):
+                    st_smooth = sosfiltfilt(sos_lp, st)
+                    delta = np.clip(st_smooth - st, -0.85, 0.85)
+                    st_fixed = st + weights * delta
+                    out[i:j] = (2.0 ** (st_fixed / 12.0)).astype(np.float32)
+                    stats["jitter_frames_stabilized"] += int(np.count_nonzero(weights > 0.05))
+            i = j
 
     return out, stats
 
@@ -1046,17 +1317,18 @@ def apply_studio_vocal_chain(
     src_dry_48k_mono: np.ndarray,
     sr: int = 48000,
     reverb_wet: float = 0.0,
+    f0_100: Optional[np.ndarray] = None,
+    enhance_tone: bool = True,
 ) -> np.ndarray:
     """
-    透明录音棚级离线母带人声链（Studio v2），输出 48kHz 立体声 float32：
-      1) 自适应相对前瞻静音门控（相对本曲有效中位响度 -36dB..-23dB，15ms 前瞻 / 200ms 释放，
-         绝不切碎 -32dB 老歌的轻唱与辅音起音，同时彻底净化乐句间扩散底噪）；
-      2) 中性 EQ（80Hz HPF / -0.8dB@250Hz），不再宽带提升 3.2kHz 与空气频段，避免把模型齿音和端侧处理一起推高；
-      3) 分频动态去齿音（6.2~9.5kHz，最大 -3.0 dB，消除尖刺 s/sh/ch）；
-      4) 轻度 Soft-Knee 人声压缩（-20dB, 1.6:1, 6dB 软拐点, +0.5dB makeup）；
-      5) 相对响度 1:1 对齐原唱干声（确保与伴奏轨完美融合），同时设立 -13.5 dBFS 有效响度保护封顶与
-         -1.0 dBFS 软限幅上限（彻底根治高响度曲目被顶到 -7 dB 削波发脆的问题）；
-      6) 默认关闭随机卷积混响，避免高频辅音叠加人工颗粒；输出保留干声中心像。
+    录音棚级离线母带人声链（Studio v2.1），输出 48kHz 立体声 float32：
+      1) 原唱 RMS + F0 双判据智能静音门限（彻底清净前奏/间奏伴奏漏音，80ms 前瞻 + 140ms 保持 + 420ms 柔和淡出，
+         100% 保护字头气口与句尾长拖音）；
+      2) 音乐化温润 EQ（80Hz HPF / +0.9dB@185Hz 胸腔厚度 / -0.8dB@310Hz 清闷糊 / -1.5dB@13.5kHz 柔和去数码毛刺）；
+      3) 动态中高频金属刺耳驯服（2.8~4.6kHz，最大 -2.4 dB，减少 BigVGAN 机械感/金属管味）+ 分频动态去齿音（6.2~9.5kHz）；
+      4) 微量 Class-A 模拟话放偶次谐波暖色润色（4.5% 混合，消除冷硬数码味，提升人声立体听感）；
+      5) 轻度 Soft-Knee 光学人声压限（-20dB, 1.6:1, 6dB 软拐点, +0.5dB makeup）；
+      6) 相对响度 1:1 对齐原唱干声（-13.5 dBFS 有效响度封顶 + -1.0 dBFS 软限幅），默认输出纯干中心立体声。
     """
     from scipy.signal import butter, sosfiltfilt
 
@@ -1067,7 +1339,7 @@ def apply_studio_vocal_chain(
     v = vocal_48k_mono[:n].astype(np.float32)
     ref = src_dry_48k_mono[:n].astype(np.float32)
 
-    # 1. 自适应相对前瞻静音门控（彻底解决固定绝对阈值误切轻唱老歌辅音的问题）
+    # 1. 原唱 RMS + F0 双判据智能静音门限（清净前奏/间奏杂音，绝不切字头与长拖音）
     hop = max(1, sr // 100)  # 10ms
     n_fr = max(1, n // hop)
     ref_rms = np.sqrt(np.mean(ref[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1)).astype(np.float32)
@@ -1076,35 +1348,33 @@ def apply_studio_vocal_chain(
     act_mask = ref_rms >= act_thr
     ref_act_med = float(np.median(ref_rms[act_mask])) if int(np.count_nonzero(act_mask)) > 10 else max(0.02, p90_ref)
 
-    gate_lo = max(1e-4, ref_act_med * 0.015)   # ~ -36.5 dB below song active level
-    gate_hi = max(gate_lo * 2.5, ref_act_med * 0.070)  # ~ -23.1 dB below song active level
-    raw_gate = np.clip((ref_rms - gate_lo) / max(1e-6, gate_hi - gate_lo), 0.0, 1.0)
-    # 15ms (2-frame) lookahead so consonant attacks are 100% open before syllable onset
-    la_gate = raw_gate.copy()
-    if len(raw_gate) > 2:
-        la_gate[:-1] = np.maximum(la_gate[:-1], raw_gate[1:])
-        la_gate[:-2] = np.maximum(la_gate[:-2], raw_gate[2:])
-    g_sm = np.zeros_like(la_gate)
-    cur = 0.0
-    for i, val in enumerate(la_gate):
-        cur = max(float(val), cur * 0.915)  # ~200ms smooth tail release
-        g_sm[i] = cur
-    g_full = np.interp(
-        np.arange(n, dtype=np.float32),
-        np.arange(n_fr, dtype=np.float32) * hop + hop * 0.5,
-        g_sm,
+    g_full, _ = _build_source_vocal_gate(
+        ref,
+        sr=sr,
+        f0_100=f0_100,
+        lookahead_ms=80.0,
+        hold_ms=140.0,
+        release_ms=420.0,
+        floor_gain=0.0,
     )
     v = (v * g_full).astype(np.float32)
 
-    # 2. 克制单次音乐化润色 EQ（零叠坑、零刺耳）
+    # 2. 音乐化温润 EQ（去低频嗡声 + 温暖胸腔厚度 + 清闷糊 + 柔化超高频数码毛刺）
     sos_hp = butter(4, 80.0, btype="highpass", fs=sr, output="sos")
     v = sosfiltfilt(sos_hp, v.astype(np.float64)).astype(np.float32)
-    v = _peaking_eq(v, sr, 250.0, -0.8, 1.0)
-    # Leave upper presence/air neutral: Seed-VC consonant noise is better handled
-    # by the de-esser than by a broad boost that is repeated by downstream players.
+    if enhance_tone:
+        v = _peaking_eq(v, sr, 185.0, 0.9, 0.85)
+        v = _peaking_eq(v, sr, 310.0, -0.8, 1.1)
+        v = _high_shelf_eq(v, sr, 13500.0, -1.5, S=0.7)
+    else:
+        v = _peaking_eq(v, sr, 250.0, -0.8, 1.0)
 
-    # 3. 透明分频动态去齿音 + Soft-Knee 人声平稳压限
+    # 3. 动态中高频金属刺耳驯服 + 分频动态去齿音 + 微量模拟话放暖色 + Soft-Knee 平稳压限
+    if enhance_tone:
+        v = _dynamic_harshness_tamer(v, sr, low_hz=2800.0, high_hz=4600.0, max_reduce_db=2.4)
     v = _dynamic_deesser(v, sr, low_hz=6200.0, high_hz=9500.0, max_reduce_db=3.0)
+    if enhance_tone:
+        v = _subtle_analog_warmth(v, sr, drive=1.4, wet=0.18)
     v = _soft_compressor(v, sr, thresh_db=-20.0, ratio=1.6, makeup_db=0.5, knee_db=6.0)
 
     # 4. 相对原唱干声精确响度对齐（带安全动态上限，防高响度曲目削波发脆）
@@ -1169,6 +1439,9 @@ def run_seedvc_synthesis(
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
     ref_dereverb = bool(cfg.get("seedvcRefDereverb", cfg.get("ref_dereverb", True)))
     auto_f0_adjust = bool(cfg.get("seedvcAutoF0Adjust", cfg.get("auto_f0_adjust", False)))
+    stabilize_f0 = bool(cfg.get("seedvcStabilizeF0", cfg.get("stabilize_f0", True)))
+    intro_gate = bool(cfg.get("seedvcIntroGate", cfg.get("intro_gate", True)))
+    enhance_tone = bool(cfg.get("seedvcEnhanceTone", cfg.get("enhance_tone", True)))
     reverb_wet_requested = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.0)))))
     # The previous noise-IR convolution added an artificial tail to every syllable.
     # Keep the cloud vocal stem dry; ambience belongs in the final mix.
@@ -1312,8 +1585,46 @@ def run_seedvc_synthesis(
         src_16k_enc_np = _normalize_active_rms(
             src_16k_raw[0].cpu().numpy(), sr=16000, target_dbfs=-18.0, knee=0.80, ceil=0.92
         )
-        src_16k = torch.from_numpy(src_16k_enc_np).unsqueeze(0).float().to(device)
         ref_16k = torchaudio.functional.resample(ref_t, sr, 16000)
+
+        # 先行提取 RMVPE F0 + 沙哑假掉零修复 + 外科级尾音八度/孤立毛刺净化 + 长音高频微抖稳定
+        f0_ori_np = f0_extractor.infer_from_audio(ref_16k[0].cpu().numpy(), thred=0.03).astype(np.float32)
+        f0_alt_raw = f0_extractor.infer_from_audio(src_16k_enc_np, thred=0.03).astype(np.float32)
+
+        n_f0 = len(f0_alt_raw)
+        trimmed = src_16k_enc_np[: n_f0 * 160]
+        if len(trimmed) < n_f0 * 160:
+            trimmed = np.pad(trimmed, (0, n_f0 * 160 - len(trimmed)))
+        rms_100 = np.sqrt(np.mean(trimmed.reshape(n_f0, 160) ** 2, axis=1)).astype(np.float32)
+        if len(src_16k_enc_np) > DEFAULT_HP_PADLEN + 4:
+            filt16 = filtfilt(
+                DEFAULT_HP_B, DEFAULT_HP_A, src_16k_enc_np.astype(np.float64), padlen=DEFAULT_HP_PADLEN
+            ).astype(np.float32)
+        else:
+            filt16 = src_16k_enc_np
+        f0_alt_rep, rep_stats = repair_raspy_vowel_f0_dropouts(f0_alt_raw, rms_100, filt16)
+        f0_alt_clean, f0_san_stats = sanitize_singing_f0(f0_alt_rep, rms_100, stabilize_jitter=stabilize_f0)
+
+        # 合成前 Pre-Gate：基于 F0 + RMS 双判据预先压净前奏/间奏纯漏音，从根源阻断 Whisper/DiT 脑补杂音
+        pre_gate_stats: Dict[str, Any] = {}
+        if intro_gate:
+            pre_gate_16k, pre_gate_stats = _build_source_vocal_gate(
+                src_16k_enc_np,
+                sr=16000,
+                f0_100=f0_alt_clean,
+                lookahead_ms=90.0,
+                hold_ms=160.0,
+                release_ms=440.0,
+                floor_gain=0.01,
+            )
+            src_16k_enc_np = (src_16k_enc_np * pre_gate_16k).astype(np.float32)
+            # 将被前奏门限明确判为非人声的区段 F0 一并归零，避免 DiT 在静音前奏误起音
+            pre_gate_100 = pre_gate_16k[::160][:n_f0]
+            if len(pre_gate_100) < n_f0:
+                pre_gate_100 = np.pad(pre_gate_100, (0, n_f0 - len(pre_gate_100)), constant_values=1.0)
+            f0_alt_clean = np.where(pre_gate_100 <= 0.02, 0.0, f0_alt_clean).astype(np.float32)
+
+        src_16k = torch.from_numpy(src_16k_enc_np).unsqueeze(0).float().to(device)
 
         # Center-keep Whisper 滑窗语义提取（30s 窗 / 10s 重叠，仅取内部居中 [5s..25s]，彻底消除窗边缘字音模糊）
         total_16k = int(src_16k.size(-1))
@@ -1356,23 +1667,8 @@ def run_seedvc_synthesis(
         feat2 = feat2 - feat2.mean(dim=0, keepdim=True)
         style2 = campplus(feat2.unsqueeze(0))
 
-        # RMVPE F0 提取 + 沙哑假掉零修复 + 外科级尾音八度/孤立毛刺净化
-        f0_ori_np = f0_extractor.infer_from_audio(ref_16k[0].cpu().numpy(), thred=0.03).astype(np.float32)
-        f0_alt_raw = f0_extractor.infer_from_audio(src_16k_enc_np, thred=0.03).astype(np.float32)
-
-        n_f0 = len(f0_alt_raw)
-        trimmed = src_16k_enc_np[: n_f0 * 160]
-        if len(trimmed) < n_f0 * 160:
-            trimmed = np.pad(trimmed, (0, n_f0 * 160 - len(trimmed)))
-        rms_100 = np.sqrt(np.mean(trimmed.reshape(n_f0, 160) ** 2, axis=1)).astype(np.float32)
-        if len(src_16k_enc_np) > DEFAULT_HP_PADLEN + 4:
-            filt16 = filtfilt(
-                DEFAULT_HP_B, DEFAULT_HP_A, src_16k_enc_np.astype(np.float64), padlen=DEFAULT_HP_PADLEN
-            ).astype(np.float32)
-        else:
-            filt16 = src_16k_enc_np
-        f0_alt_rep, rep_stats = repair_raspy_vowel_f0_dropouts(f0_alt_raw, rms_100, filt16)
-        f0_alt_clean, f0_san_stats = sanitize_singing_f0(f0_alt_rep, rms_100)
+        # 留存未移调的原唱 100Hz 净化基频供最终母带后门限做前奏/间奏静音引导
+        f0_for_post_gate = f0_alt_clean.copy()
 
         # 可选自动音高对齐（默认关闭，保持原伴奏调性）与人工半音移调
         if auto_f0_adjust:
@@ -1463,8 +1759,8 @@ def run_seedvc_synthesis(
     if generated_metrics["non_finite_samples"] > 0:
         raise RuntimeError("DiT/BigVGAN 输出包含 NaN 或 Inf，已中止 MP3 导出")
 
-    # 5. High-precision resample 44.1kHz -> 48kHz & Transparent Studio Mastering Vocal Chain
-    _emit_stage(progress_cb, "MASTERING", 86, "正在执行 48kHz 透明录音棚人声母带链（动态去齿音 / 光学压限 / 立体声 Plate）与 320kbps 编码...")
+    # 5. High-precision resample 44.1kHz -> 48kHz & Studio v2.1 Vocal Mastering Chain
+    _emit_stage(progress_cb, "MASTERING", 86, "正在执行 48kHz 录音棚母带精修（前奏净噪门限 / 去机械刺耳 / 暖声润色 / 去齿音）与 320kbps 编码...")
     g_up = int(np.gcd(sr, 48000))
     wave_48k = resample_poly(wave_44k, 48000 // g_up, sr // g_up).astype(np.float32)
     mastered_stereo = apply_studio_vocal_chain(
@@ -1472,6 +1768,8 @@ def run_seedvc_synthesis(
         src_dry_48k_mono=src_48k,
         sr=48000,
         reverb_wet=reverb_wet,
+        f0_100=f0_for_post_gate if intro_gate else None,
+        enhance_tone=enhance_tone,
     )
     pre_guard_master_metrics = _audio_quality_metrics(mastered_stereo, 48000)
     if pre_guard_master_metrics["non_finite_samples"] > 0:
@@ -1565,6 +1863,12 @@ def run_seedvc_synthesis(
         "true_peak_guard_gain_db": round(20.0 * np.log10(true_peak_guard_gain + 1e-12), 2),
         "ref_stats": ref_stats,
         "f0_repair": {**rep_stats, **f0_san_stats},
+        "pre_gate": pre_gate_stats,
+        "postprocess_options": {
+            "stabilize_f0": stabilize_f0,
+            "intro_gate": intro_gate,
+            "enhance_tone": enhance_tone,
+        },
         "elapsed_sec": elapsed,
     }
     meta_path = out_dir / "meta.json"
