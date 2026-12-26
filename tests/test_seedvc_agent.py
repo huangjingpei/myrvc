@@ -29,6 +29,7 @@ from compute_agent.seedvc_engine import (
     _subtle_analog_warmth,
     apply_studio_vocal_chain,
     check_seedvc_models_status,
+    compute_smart_octave_shift,
     prepare_clean_user_reference,
     sanitize_singing_f0,
     select_best_reference_window,
@@ -388,6 +389,46 @@ class SeedVcComputeAgentTest(unittest.TestCase):
         h2_db = 20.0 * np.log10((f2 + 1e-9) / (f1 + 1e-9))
         self.assertGreater(h2_db, -55.0)
         self.assertLess(h2_db, -38.0)
+
+    def test_compute_smart_octave_shift_cross_gender_and_safety_guards(self) -> None:
+        # 1. Deep male (131Hz) singing high female soprano (Zouxikou: 233..393..529Hz) -> exact -12st
+        male_ref = np.linspace(102.0, 164.0, 120, dtype=np.float32)
+        soprano_src = np.linspace(233.0, 529.0, 200, dtype=np.float32)
+        shift, info = compute_smart_octave_shift(soprano_src, male_ref)
+        self.assertEqual(shift, -12)
+        self.assertTrue(info["applied"])
+        self.assertEqual(info["reason"], "cross_register_octave_down")
+
+        # 2. Male (131Hz) singing male pop ballad (130..195..265Hz) -> stays 0st
+        male_pop = np.linspace(130.0, 265.0, 200, dtype=np.float32)
+        shift2, info2 = compute_smart_octave_shift(male_pop, male_ref)
+        self.assertEqual(shift2, 0)
+        self.assertFalse(info2["applied"])
+
+        # 3. Male (131Hz) singing high male tenor (155..245..340Hz) -> stays 0st (protects verses from <85Hz growl)
+        male_tenor = np.linspace(155.0, 340.0, 200, dtype=np.float32)
+        shift3, info3 = compute_smart_octave_shift(male_tenor, male_ref)
+        self.assertEqual(shift3, 0)
+        self.assertFalse(info3["applied"])
+
+        # 4. Female (265Hz) singing deep male song (110..150..210Hz) -> exact +12st
+        female_ref = np.linspace(220.0, 320.0, 120, dtype=np.float32)
+        deep_male_src = np.linspace(110.0, 210.0, 200, dtype=np.float32)
+        shift4, info4 = compute_smart_octave_shift(deep_male_src, female_ref)
+        self.assertEqual(shift4, 12)
+        self.assertTrue(info4["applied"])
+        self.assertEqual(info4["reason"], "cross_register_octave_up")
+
+        # 5. Female alto (ref p10=190Hz, med=225Hz) singing soprano (240..420..600Hz) -> blocked by female low floor
+        female_alto_ref = np.linspace(185.0, 270.0, 120, dtype=np.float32)
+        shift5, info5 = compute_smart_octave_shift(soprano_src, female_alto_ref)
+        self.assertEqual(shift5, 0)
+        self.assertFalse(info5["applied"])
+
+        # 6. Insufficient voiced frames -> safe 0st no-op
+        shift6, info6 = compute_smart_octave_shift(np.zeros(100, dtype=np.float32), male_ref)
+        self.assertEqual(shift6, 0)
+        self.assertEqual(info6["reason"], "insufficient_voiced_frames")
 
 
 if __name__ == "__main__":

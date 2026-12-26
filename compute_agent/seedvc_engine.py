@@ -1247,6 +1247,88 @@ def sanitize_singing_f0(
     return out, stats
 
 
+def compute_smart_octave_shift(
+    f0_src_hz: np.ndarray,
+    f0_ref_hz: np.ndarray,
+    threshold_semitones: float = 8.5,
+    min_src_median_for_down_hz: float = 265.0,
+    max_src_median_for_up_hz: float = 220.0,
+    min_shifted_p10_hz: float = 85.0,
+    max_shifted_p90_hz: float = 620.0,
+    min_ref_p10_ratio_for_down: float = 0.72,
+) -> Tuple[int, Dict[str, Any]]:
+    """
+    跨性别 / 跨音域智能整八度同调适配（±12 半音，严格保持与原版伴奏 100% 同调）：
+      - 当原唱基频中位数比用户参考声纹高 >= 8.5 半音（如男声唱女高音《走西口》差 +19 半音），
+        且原唱本身处于女声/高音区（>= 265 Hz）、降八度后低音段仍安全高于 85 Hz 且不低于用户
+        底音的 72% 时，自动施加精确 -12 半音（降整八度），彻底消除变调、挤嗓与胸腔缺失；
+      - 当原唱基频中位数比用户参考声纹低 <= -8.5 半音（如女声唱男低音），且原唱处于男低音区
+        （<= 220 Hz）、升八度后高音段不高于 620 Hz 时，自动施加精确 +12 半音（升整八度）；
+      - 同性别或音域兼容的曲目保持 0 半音，不做任何干预。
+    """
+    v_src = np.asarray(f0_src_hz, dtype=np.float64)
+    v_ref = np.asarray(f0_ref_hz, dtype=np.float64)
+    v_src = v_src[np.isfinite(v_src) & (v_src > 1.0)]
+    v_ref = v_ref[np.isfinite(v_ref) & (v_ref > 1.0)]
+
+    info: Dict[str, Any] = {
+        "applied": False,
+        "shift_semitones": 0,
+        "gap_semitones": 0.0,
+        "src_f0_p10_hz": 0.0,
+        "src_f0_median_hz": 0.0,
+        "src_f0_p90_hz": 0.0,
+        "ref_f0_p10_hz": 0.0,
+        "ref_f0_median_hz": 0.0,
+        "ref_f0_p90_hz": 0.0,
+        "reason": "insufficient_voiced_frames",
+    }
+    if len(v_src) < 15 or len(v_ref) < 15:
+        return 0, info
+
+    src_p10, src_med, src_p90 = [float(x) for x in np.percentile(v_src, [10, 50, 90])]
+    ref_p10, ref_med, ref_p90 = [float(x) for x in np.percentile(v_ref, [10, 50, 90])]
+    gap_st = float(12.0 * np.log2(src_med / max(ref_med, 1.0)))
+
+    info.update(
+        {
+            "gap_semitones": round(gap_st, 2),
+            "src_f0_p10_hz": round(src_p10, 2),
+            "src_f0_median_hz": round(src_med, 2),
+            "src_f0_p90_hz": round(src_p90, 2),
+            "ref_f0_p10_hz": round(ref_p10, 2),
+            "ref_f0_median_hz": round(ref_med, 2),
+            "ref_f0_p90_hz": round(ref_p90, 2),
+        }
+    )
+
+    # Case 1: 男声唱女高音 -> 精确降一个八度 (-12 st)
+    if gap_st >= threshold_semitones and src_med >= min_src_median_for_down_hz:
+        shifted_p10 = src_p10 * 0.5
+        safe_floor = max(min_shifted_p10_hz, ref_p10 * min_ref_p10_ratio_for_down)
+        if shifted_p10 >= safe_floor and abs(gap_st - 12.0) < abs(gap_st) - 1.5:
+            info["applied"] = True
+            info["shift_semitones"] = -12
+            info["reason"] = "cross_register_octave_down"
+            return -12, info
+        info["reason"] = "octave_down_blocked_by_low_floor"
+        return 0, info
+
+    # Case 2: 女声唱男低音 -> 精确升一个八度 (+12 st)
+    if gap_st <= -threshold_semitones and src_med <= max_src_median_for_up_hz:
+        shifted_p90 = src_p90 * 2.0
+        if shifted_p90 <= max_shifted_p90_hz and abs(gap_st + 12.0) < abs(gap_st) - 1.5:
+            info["applied"] = True
+            info["shift_semitones"] = 12
+            info["reason"] = "cross_register_octave_up"
+            return 12, info
+        info["reason"] = "octave_up_blocked_by_high_ceiling"
+        return 0, info
+
+    info["reason"] = "within_compatible_register"
+    return 0, info
+
+
 def _plan_silence_aware_chunks(
     total_frames: int,
     max_chunk_frames: int,
@@ -1435,13 +1517,24 @@ def run_seedvc_synthesis(
 
     diffusion_steps = max(15, min(60, int(cfg.get("seedvcDiffusionSteps", cfg.get("diffusion_steps", 45)))))
     cfg_rate = max(0.0, min(1.0, float(cfg.get("seedvcCfgRate", cfg.get("cfg_rate", 0.65)))))
-    semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
+    requested_semi_shift = max(-12, min(12, int(cfg.get("seedvcPitchShift", cfg.get("pitch_shift", 0)))))
+    semi_shift = requested_semi_shift
     auto_clean_ref = bool(cfg.get("seedvcAutoCleanRef", cfg.get("auto_clean_ref", True)))
     ref_dereverb = bool(cfg.get("seedvcRefDereverb", cfg.get("ref_dereverb", True)))
     auto_f0_adjust = bool(cfg.get("seedvcAutoF0Adjust", cfg.get("auto_f0_adjust", False)))
+    auto_octave = bool(cfg.get("seedvcAutoOctave", cfg.get("auto_octave", True)))
     stabilize_f0 = bool(cfg.get("seedvcStabilizeF0", cfg.get("stabilize_f0", True)))
     intro_gate = bool(cfg.get("seedvcIntroGate", cfg.get("intro_gate", True)))
     enhance_tone = bool(cfg.get("seedvcEnhanceTone", cfg.get("enhance_tone", True)))
+    dump_intermediates = bool(
+        cfg.get(
+            "seedvcDumpIntermediates",
+            cfg.get("dump_intermediates", (os.environ.get("VG_SEEDVC_DUMP_INTERMEDIATES") or "").strip().lower() in ("1", "true", "yes")),
+        )
+    )
+    intermediates_dir = (out_dir / "intermediates") if dump_intermediates else None
+    if intermediates_dir is not None:
+        intermediates_dir.mkdir(parents=True, exist_ok=True)
     reverb_wet_requested = max(0.0, min(0.25, float(cfg.get("seedvcStudioReverbWet", cfg.get("reverb_wet", 0.0)))))
     # The previous noise-IR convolution added an artificial tail to every syllable.
     # Keep the cloud vocal stem dry; ambience belongs in the final mix.
@@ -1624,6 +1717,9 @@ def run_seedvc_synthesis(
                 pre_gate_100 = np.pad(pre_gate_100, (0, n_f0 - len(pre_gate_100)), constant_values=1.0)
             f0_alt_clean = np.where(pre_gate_100 <= 0.02, 0.0, f0_alt_clean).astype(np.float32)
 
+        if intermediates_dir is not None:
+            sf.write(str(intermediates_dir / "stage2_pre_gated_source_16k.wav"), src_16k_enc_np, 16000, subtype="PCM_16")
+
         src_16k = torch.from_numpy(src_16k_enc_np).unsqueeze(0).float().to(device)
 
         # Center-keep Whisper 滑窗语义提取（30s 窗 / 10s 重叠，仅取内部居中 [5s..25s]，彻底消除窗边缘字音模糊）
@@ -1670,13 +1766,33 @@ def run_seedvc_synthesis(
         # 留存未移调的原唱 100Hz 净化基频供最终母带后门限做前奏/间奏静音引导
         f0_for_post_gate = f0_alt_clean.copy()
 
-        # 可选自动音高对齐（默认关闭，保持原伴奏调性）与人工半音移调
+        # 智能整八度同调音域适配（±12 半音，严格保持与伴奏同调；若已显式指定 pitch_shift 或开启 auto_f0_adjust 则尊重显式配置）
+        auto_octave_info: Dict[str, Any] = {
+            "enabled": auto_octave,
+            "applied": False,
+            "shift_semitones": 0,
+            "reason": "skipped_manual_or_auto_f0",
+        }
         if auto_f0_adjust:
             v_ori = f0_ori_np[f0_ori_np > 1.0]
             v_alt = f0_alt_clean[f0_alt_clean > 1.0]
             if len(v_ori) > 10 and len(v_alt) > 10:
                 ratio = float(np.median(v_ori) / np.median(v_alt))
                 f0_alt_clean = np.where(f0_alt_clean > 1.0, f0_alt_clean * ratio, 0.0).astype(np.float32)
+        elif requested_semi_shift == 0 and auto_octave:
+            smart_shift, smart_info = compute_smart_octave_shift(f0_alt_clean, f0_ori_np)
+            auto_octave_info = {"enabled": True, **smart_info}
+            if smart_shift != 0:
+                semi_shift = smart_shift
+                _emit_stage(
+                    progress_cb,
+                    "SYNTHESIZING",
+                    30,
+                    f"检测到跨音域曲目（原唱中位 {smart_info['src_f0_median_hz']}Hz vs 用户 {smart_info['ref_f0_median_hz']}Hz，差 {smart_info['gap_semitones']:+.1f} 半音），已自动整八度同调适配 {semi_shift:+d} 半音",
+                )
+        elif not auto_octave:
+            auto_octave_info["reason"] = "disabled_by_config"
+
         if semi_shift != 0:
             f0_alt_clean = np.where(
                 f0_alt_clean > 1.0, f0_alt_clean * (2.0 ** (semi_shift / 12.0)), 0.0
@@ -1758,6 +1874,8 @@ def run_seedvc_synthesis(
     generated_metrics = _audio_quality_metrics(wave_44k, sr)
     if generated_metrics["non_finite_samples"] > 0:
         raise RuntimeError("DiT/BigVGAN 输出包含 NaN 或 Inf，已中止 MP3 导出")
+    if intermediates_dir is not None:
+        sf.write(str(intermediates_dir / "stage3_dit_bigvgan_raw_44k.wav"), wave_44k, sr, subtype="PCM_16")
 
     # 5. High-precision resample 44.1kHz -> 48kHz & Studio v2.1 Vocal Mastering Chain
     _emit_stage(progress_cb, "MASTERING", 86, "正在执行 48kHz 录音棚母带精修（前奏净噪门限 / 去机械刺耳 / 暖声润色 / 去齿音）与 320kbps 编码...")
@@ -1777,6 +1895,8 @@ def run_seedvc_synthesis(
     mastered_stereo, true_peak_before_guard, true_peak_guard_gain = _guard_true_peak(
         mastered_stereo, ceiling_db=-2.0
     )
+    if intermediates_dir is not None:
+        sf.write(str(intermediates_dir / "stage4_mastered_48k.wav"), mastered_stereo, 48000, subtype="PCM_16")
     master_metrics = _audio_quality_metrics(mastered_stereo, 48000)
 
     tmp_wav = out_dir / "_baked_vocal_48k.wav"
@@ -1839,7 +1959,9 @@ def run_seedvc_synthesis(
         "bitrate_kbps": bitrate_kbps,
         "diffusion_steps": diffusion_steps,
         "cfg_rate": cfg_rate,
+        "pitch_shift_requested": requested_semi_shift,
         "pitch_shift_semitones": semi_shift,
+        "auto_octave": auto_octave_info,
         "reverb_wet": reverb_wet,
         "reverb_wet_requested": reverb_wet_requested,
         "chunks_count": n_chunks,
@@ -1865,10 +1987,13 @@ def run_seedvc_synthesis(
         "f0_repair": {**rep_stats, **f0_san_stats},
         "pre_gate": pre_gate_stats,
         "postprocess_options": {
+            "auto_octave": auto_octave,
             "stabilize_f0": stabilize_f0,
             "intro_gate": intro_gate,
             "enhance_tone": enhance_tone,
+            "dump_intermediates": dump_intermediates,
         },
+        "intermediates_dir": str(intermediates_dir) if intermediates_dir is not None else "",
         "elapsed_sec": elapsed,
     }
     meta_path = out_dir / "meta.json"
